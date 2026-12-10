@@ -25,14 +25,13 @@ def rules(v):
     return {x.rule for x in v}
 
 
-# ----------------------------------------------------------------- checker
 def test_baseline_roster_is_clean(store):
     assert check(store, store.roster) == []
 
 
 def test_checker_catches_rest_violation(store):
     r = copy.deepcopy(store.roster)
-    r["E05"]["Fri"], r["E05"]["Sat"] = "E", "M"   # close 23:00 then open 08:00 = 9h rest
+    r["E05"]["Fri"], r["E05"]["Sat"] = "E", "M"  
     assert "min_rest" in rules(check(store, r))
 
 
@@ -45,7 +44,7 @@ def test_checker_catches_hours_and_days_off(store):
 
 def test_checker_catches_availability_pos_and_keyholder(store):
     r = copy.deepcopy(store.roster)
-    r["E11"]["Sun"] = "M"                            # Rohan never works Sun
+    r["E11"]["Sun"] = "M"                          
     assert "availability" in rules(check(store, r))
     empty = {e: {d: None for d in days} for e, days in store.roster.items()}
     got = rules(check(store, empty))
@@ -61,7 +60,6 @@ def test_approved_overtime_is_respected_but_capped(store):
     assert "overtime_cap" in rules(check(store, r, approvals=Approvals(overtime={"E03": 12})))
 
 
-# ----------------------------------------------------------------- solver
 def test_absence_repair_is_minimal_and_clean(store):
     reqs = [Absence(employee="E01", days=["Thu"])]
     res = repair(store, reqs)
@@ -128,7 +126,6 @@ def test_requests_about_the_past_are_questioned(store):
     assert not issues and reqs[0].days == ["Thu"] and notes
 
 
-# ----------------------------------------------------------------- requests / grounding
 def test_day_and_name_normalisation(store):
     pm = ParsedMessage.model_validate({"requests": [
         {"kind": "absence", "employee": "priyaa", "days": ["thursday", "Thu"]},
@@ -159,7 +156,7 @@ def test_staffing_validation():
     with pytest.raises(Exception):
         StaffingChange(day="Sat", start_hour=21, end_hour=17, extra=1)
     with pytest.raises(Exception):
-        StaffingChange(day="Sat", start_hour=17, end_hour=21)          # neither extra nor min_total
+        StaffingChange(day="Sat", start_hour=17, end_hour=21)          
     with pytest.raises(Exception):
         StaffingChange(day="Funday", start_hour=17, end_hour=21, extra=1)
 
@@ -169,7 +166,6 @@ def test_extract_json_handles_fences_and_chatter():
     assert extract_json('blah {"a": {"b": 2}} blah') == {"a": {"b": 2}}
 
 
-# ----------------------------------------------------------------- parser (fake LLM)
 class FakeLLM:
     model = "fake"
 
@@ -208,7 +204,6 @@ def test_standing_absence_persists(store):
     assert second.repair.roster["E01"]["Thu"] is None   # sick Priya not pulled back in
 
 
-# ----------------------------------------------------------------- presets + eval labels
 def test_presets_on_the_pinned_wednesday(store):
     labels = [p["label"] for p in make_presets(store)]
     assert labels == ["Sick tomorrow", "Sick + rush", "Weekend sale", "Late tomorrow", "Close Fri, open Sat"]
@@ -218,7 +213,6 @@ def test_presets_on_the_pinned_wednesday(store):
 
 @pytest.mark.parametrize("today", DAYS)
 def test_presets_work_on_every_weekday(store, today):
-    """Whatever day the app is opened, every enabled example runs and every output is legal."""
     store.today = today
     for p in make_presets(store):
         if p["disabled"]:
@@ -239,7 +233,6 @@ def test_eval_labels_still_hold(store):
         assert res.status == c["expected"], c["id"]
 
 
-# ----------------------------------------------------------------- LLM client (no network)
 class _Err(Exception):
     def __init__(self, status, msg="err"):
         super().__init__(f"Error code: {status} - {msg}")
@@ -298,7 +291,6 @@ def test_out_of_credit_message_is_actionable():
     assert "Groq" in friendly_error(_Err(402))
 
 
-# ----------------------------------------------------------------- team + demand editing
 def test_team_edit_adds_people_and_repairs_broken_rules(store):
     from shiftfix.agent import run_update
     from shiftfix.team import apply_team, team_rows
@@ -342,12 +334,11 @@ def test_rebuild_only_touches_today_onwards(store):
 def test_daily_rules_ignore_days_that_already_happened(store):
     store.today = "Thu"
     r = copy.deepcopy(store.roster)
-    store.demand["Mon"] = [9] * len(store.demand["Mon"])   # Monday is over: can't become "understaffed"
+    store.demand["Mon"] = [9] * len(store.demand["Mon"])   
     assert check(store, r) == []
 
 
 def test_eval_report_renders_for_online_runs():
-    """Guards the eval script itself (a broken report line once slipped through)."""
     import types
     from evals import run_eval
     rows = [{"id": "c01", "lang": "en", "message": "m", "expected": "ok", "sf_status": "ok", "sf_outcome_ok": True,
@@ -358,8 +349,6 @@ def test_eval_report_renders_for_online_runs():
     md = run_eval.report(rows, args, client)
     assert "via groq" in md and "LLM-only baseline" in md
 
-
-# ----------------------------------------------------------------- independence, cross-week rest, fairness
 def test_checker_helpers_agree_with_solver_side_helpers(store):
     """Differential test: the checker re-derives rest/coverage itself; it must agree with the shared helpers."""
     import itertools
@@ -383,7 +372,7 @@ def test_checker_helpers_agree_with_solver_side_helpers(store):
 
 def test_rest_is_checked_across_the_week_boundary(store):
     store.today = "Mon"
-    store.last_week_sunday["E05"] = "E"                      # Vikram closed last Sunday at 23:00
+    store.last_week_sunday["E05"] = "E"                     
     res = repair(store, [AssignShift(employee="E05", day="Mon", shift="M")])  # ...then opens Monday 08:00?
     assert res.status == "infeasible" and any(t.kind == "rest" for t in res.core)
     r = copy.deepcopy(store.roster)
@@ -396,9 +385,9 @@ def test_spread_load_protects_overloaded_staff_when_an_alternative_exists(store)
     store.fairness = "fewest_changes"
     a = repair(store, reqs)
     called = {c.emp for c in a.changes if c.kind == "call_in"}
-    assert "E11" in called                                   # Rohan is the cheapest pick
+    assert "E11" in called                                   
     store.fairness = "spread_load"
-    store.cover_history["E11"] = 20                          # ...but he's been covering everything
+    store.cover_history["E11"] = 20                         
     b = repair(store, reqs)
     assert "E11" not in {c.emp for c in b.changes if c.kind == "call_in"}
     assert check(store, b.roster, reqs, base=store.roster) == []   # fairness never costs a hard rule
@@ -428,7 +417,6 @@ def test_fairness_checks_are_timed_in_the_trace(store):
     assert "Fairness" in steps and steps["Fairness"]["short"].endswith(("re-solve", "re-solves"))
 
 
-# ----------------------------------------------------------------- late arrival / early leave (regression)
 def _late(store, msg, req):
     return run(msg, store, parsed_override=ParsedMessage.model_validate({"requests": [req]}))
 
@@ -444,9 +432,9 @@ def test_late_arrival_trims_the_shift_instead_of_removing_it(store):
                     {"kind": "late_arrival", "employee": "Vikram", "day": "Fri", "available_from": 16})
         assert res.status == "ok", res.clarification
         new = res.repair.roster
-        assert new["E05"]["Fri"] == "16-23"                       # shift kept, start moved
-        assert new["E05"]["Sat"] == sat_before                   # not pushed to another day
-        assert weekly_hours(new, "E05") == weekly_hours(store.roster, "E05") - 1   # 7h Friday, not 0
+        assert new["E05"]["Fri"] == "16-23"                       
+        assert new["E05"]["Sat"] == sat_before                 
+        assert weekly_hours(new, "E05") == weekly_hours(store.roster, "E05") - 1  
         assert check(store, new, res.requests, base=store.roster) == []
         assert any("arrives late" in r["why"] for r in res.reasons)
         assert "not an absence" in res.request_lines[0]
@@ -496,12 +484,12 @@ def test_checker_validates_adjusted_shifts_independently(store):
     for code in ["M", "E", "16-23", "12-19", "8-11", "16-18", "7-12", "15-24", "x", "16-25"]:
         assert _span(code) == shift_span(code), code
     r = copy.deepcopy(store.roster)
-    r["E05"]["Fri"] = "16-18"                                  # 2h: below the 3h minimum
+    r["E05"]["Fri"] = "16-18"                                 
     assert "bad_shift" in rules(check(store, r))
     store.today = "Thu"
     r = copy.deepcopy(store.roster)
     late = LateArrival(employee="E05", day="Fri", available_from=16)
-    assert "late_arrival" in rules(check(store, r, [late]))     # still 15-23 -> starts before 16:00
+    assert "late_arrival" in rules(check(store, r, [late]))    
 
 
 def test_lost_hours_are_covered_only_when_demand_needs_it(store):
