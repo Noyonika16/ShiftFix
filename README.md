@@ -1,5 +1,9 @@
 # ShiftFix
 
+**Live Demo:** https://shiftfix-cx5ykaaooa8ku2pckapprux.streamlit.app/
+
+An AI-powered, fairness-aware workforce roster repair agent.
+
 **When the roster breaks, fix the problem, not the rules.** ShiftFix is an emergency roster-repair agent for retail stores: the LLM translates the manager's message, a constraint solver repairs the roster with the fewest changes, spreads emergency work fairly, and an independent checker verifies every result. When no legal fix exists, it says exactly why and what you can do instead.
 
 > 7:00 AM, WhatsApp from the store manager:
@@ -198,3 +202,5 @@ Rules: weekly contract hours (+ up to 8h overtime only with approval), ≥11h re
 - **Learning from manager overrides**: when a manager rejects a suggestion, store it as a structured preference and feed it back as a soft objective, never as a way around a hard rule.
 - **Voice notes**: Hinglish audio → transcript → the same parser.
 - **Grow the eval** from real (anonymised) manager messages, plus a larger scenario set comparing a plain LLM, a basic CP-SAT scheduler, and ShiftFix.
+
+
