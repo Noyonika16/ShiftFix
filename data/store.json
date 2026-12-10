@@ -1,0 +1,382 @@
+{
+  "name": "Store #14 — Andheri West (SIMULATED)",
+  "city": "Mumbai",
+  "simulated": true,
+  "today": "Wed",
+  "employees": [
+    {
+      "id": "E01",
+      "name": "Priya Sharma",
+      "contract": "FT",
+      "pos": true,
+      "keyholder": false,
+      "unavailable_days": []
+    },
+    {
+      "id": "E02",
+      "name": "Rahul Verma",
+      "contract": "FT",
+      "pos": true,
+      "keyholder": true,
+      "unavailable_days": []
+    },
+    {
+      "id": "E03",
+      "name": "Amit Patel",
+      "contract": "FT",
+      "pos": false,
+      "keyholder": false,
+      "unavailable_days": []
+    },
+    {
+      "id": "E04",
+      "name": "Sneha Iyer",
+      "contract": "FT",
+      "pos": true,
+      "keyholder": true,
+      "unavailable_days": []
+    },
+    {
+      "id": "E05",
+      "name": "Vikram Singh",
+      "contract": "FT",
+      "pos": false,
+      "keyholder": true,
+      "unavailable_days": []
+    },
+    {
+      "id": "E06",
+      "name": "Neha Gupta",
+      "contract": "FT",
+      "pos": true,
+      "keyholder": false,
+      "unavailable_days": []
+    },
+    {
+      "id": "E07",
+      "name": "Arjun Nair",
+      "contract": "FT",
+      "pos": false,
+      "keyholder": false,
+      "unavailable_days": []
+    },
+    {
+      "id": "E08",
+      "name": "Karan Mehta",
+      "contract": "FT",
+      "pos": false,
+      "keyholder": true,
+      "unavailable_days": []
+    },
+    {
+      "id": "E09",
+      "name": "Pooja Reddy",
+      "contract": "PT",
+      "pos": true,
+      "keyholder": false,
+      "unavailable_days": [
+        "Mon",
+        "Tue"
+      ]
+    },
+    {
+      "id": "E10",
+      "name": "Ananya Das",
+      "contract": "PT",
+      "pos": false,
+      "keyholder": false,
+      "unavailable_days": [
+        "Mon",
+        "Tue",
+        "Wed"
+      ]
+    },
+    {
+      "id": "E11",
+      "name": "Rohan Joshi",
+      "contract": "PT",
+      "pos": false,
+      "keyholder": false,
+      "unavailable_days": [
+        "Sun"
+      ]
+    },
+    {
+      "id": "E12",
+      "name": "Fatima Shaikh",
+      "contract": "PT",
+      "pos": false,
+      "keyholder": false,
+      "unavailable_days": [
+        "Thu"
+      ]
+    }
+  ],
+  "rules": {
+    "max_weekly_hours": {
+      "FT": 40,
+      "PT": 24
+    },
+    "max_overtime_hours": 8,
+    "min_rest_hours": 11,
+    "min_days_off": 1,
+    "pos_every_open_hour": true,
+    "keyholder_open_close": true
+  },
+  "demand": {
+    "Mon": [
+      2,
+      2,
+      2,
+      3,
+      4,
+      4,
+      3,
+      2,
+      2,
+      3,
+      4,
+      4,
+      3,
+      2,
+      2
+    ],
+    "Tue": [
+      2,
+      2,
+      2,
+      3,
+      4,
+      4,
+      3,
+      2,
+      2,
+      3,
+      4,
+      4,
+      3,
+      2,
+      2
+    ],
+    "Wed": [
+      2,
+      2,
+      2,
+      3,
+      4,
+      4,
+      3,
+      2,
+      2,
+      3,
+      4,
+      4,
+      3,
+      2,
+      2
+    ],
+    "Thu": [
+      2,
+      2,
+      2,
+      3,
+      4,
+      4,
+      3,
+      2,
+      2,
+      3,
+      4,
+      4,
+      3,
+      2,
+      2
+    ],
+    "Fri": [
+      2,
+      2,
+      2,
+      3,
+      3,
+      3,
+      3,
+      3,
+      3,
+      4,
+      4,
+      4,
+      4,
+      3,
+      2
+    ],
+    "Sat": [
+      2,
+      3,
+      3,
+      4,
+      4,
+      4,
+      4,
+      3,
+      3,
+      4,
+      5,
+      5,
+      5,
+      3,
+      2
+    ],
+    "Sun": [
+      2,
+      3,
+      3,
+      4,
+      4,
+      4,
+      4,
+      3,
+      3,
+      4,
+      5,
+      5,
+      5,
+      3,
+      2
+    ]
+  },
+  "roster": {
+    "E01": {
+      "Mon": "E",
+      "Tue": "E",
+      "Wed": "E",
+      "Thu": "P",
+      "Fri": "M",
+      "Sat": null,
+      "Sun": "P"
+    },
+    "E02": {
+      "Mon": "M",
+      "Tue": "P",
+      "Wed": "P",
+      "Thu": "E",
+      "Fri": null,
+      "Sat": "E",
+      "Sun": "E"
+    },
+    "E03": {
+      "Mon": "M",
+      "Tue": "P",
+      "Wed": null,
+      "Thu": "D",
+      "Fri": "P",
+      "Sat": "M",
+      "Sun": "E"
+    },
+    "E04": {
+      "Mon": "M",
+      "Tue": "M",
+      "Wed": null,
+      "Thu": null,
+      "Fri": "M",
+      "Sat": "M",
+      "Sun": "M"
+    },
+    "E05": {
+      "Mon": "E",
+      "Tue": "E",
+      "Wed": "E",
+      "Thu": "D",
+      "Fri": "E",
+      "Sat": null,
+      "Sun": null
+    },
+    "E06": {
+      "Mon": "P",
+      "Tue": "M",
+      "Wed": "M",
+      "Thu": "M",
+      "Fri": "D",
+      "Sat": null,
+      "Sun": null
+    },
+    "E07": {
+      "Mon": "M",
+      "Tue": "M",
+      "Wed": null,
+      "Thu": null,
+      "Fri": "E",
+      "Sat": "D",
+      "Sun": "M"
+    },
+    "E08": {
+      "Mon": null,
+      "Tue": "M",
+      "Wed": "M",
+      "Thu": "M",
+      "Fri": null,
+      "Sat": "E",
+      "Sun": "D"
+    },
+    "E09": {
+      "Mon": null,
+      "Tue": null,
+      "Wed": "P",
+      "Thu": "P",
+      "Fri": "E",
+      "Sat": "P",
+      "Sun": "P"
+    },
+    "E10": {
+      "Mon": null,
+      "Tue": null,
+      "Wed": null,
+      "Thu": "E",
+      "Fri": null,
+      "Sat": "M",
+      "Sun": "E"
+    },
+    "E11": {
+      "Mon": null,
+      "Tue": null,
+      "Wed": "D",
+      "Thu": null,
+      "Fri": null,
+      "Sat": "E",
+      "Sun": null
+    },
+    "E12": {
+      "Mon": "P",
+      "Tue": null,
+      "Wed": "M",
+      "Thu": null,
+      "Fri": null,
+      "Sat": "P",
+      "Sun": "M"
+    }
+  },
+  "overtime_approved": {},
+  "last_week_sunday": {
+    "E01": "E",
+    "E02": "M",
+    "E03": "D",
+    "E04": "M",
+    "E05": "E",
+    "E06": "M",
+    "E07": "D",
+    "E08": "M",
+    "E09": "E",
+    "E10": "M",
+    "E11": "E",
+    "E12": "M"
+  },
+  "cover_history": {
+    "E11": 4,
+    "E12": 2,
+    "E06": 2,
+    "E08": 1,
+    "E07": 1,
+    "E09": 1
+  },
+  "covers_this_week": {},
+  "fairness": "spread_load"
+}

@@ -1,0 +1,6 @@
+ortools>=9.10
+streamlit>=1.40
+pydantic>=2.6
+openai>=1.40
+python-dotenv>=1.0
+pytest>=8.0
