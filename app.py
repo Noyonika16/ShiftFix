@@ -1,10 +1,6 @@
-"""ShiftFix — Streamlit UI.
-
-Run:  python -m streamlit run app.py
-"""
 from __future__ import annotations
 
-try:  # optional: load GROQ_API_KEY / OPENROUTER_API_KEY etc. from a local .env
+try: 
     from dotenv import load_dotenv
     load_dotenv()
 except ImportError:
@@ -14,9 +10,7 @@ import html
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-
 import streamlit as st
-
 from shiftfix.agent import run, run_update
 from shiftfix.domain import DAY_NAMES, DAYS, HOURS, OPEN_HOUR, SHIFTS, Store, shift_label, staff_on, weekly_hours
 from shiftfix.presets import expected_parse, make_presets
@@ -28,7 +22,6 @@ ROOT = Path(__file__).parent
 st.set_page_config(page_title="ShiftFix: roster repair agent", page_icon="🗓️", layout="wide",
                    initial_sidebar_state="collapsed")
 
-# Streamlit Cloud / HF secrets -> env (the parser reads env)
 try:
     for k in ("GROQ_API_KEY", "OPENROUTER_API_KEY", "LLM_PROVIDER", "LLM_MODEL", "LLM_REASONING_EFFORT",
               "LLM_BASE_URL", "LLM_API_KEY"):
@@ -39,12 +32,11 @@ except Exception:
 
 ss = st.session_state
 
-
 def load_store() -> Store:
     return Store.load(ROOT / "data" / "store.json")
 
 
-# --------------------------------------------------------------------------- clock
+
 # The store is in Mumbai: use IST (a fixed +05:30 offset, so no timezone database is needed on Windows).
 IST = timezone(timedelta(hours=5, minutes=30))
 NOW = datetime.now(IST)
@@ -54,24 +46,23 @@ DATES = {d: WEEK_START + timedelta(days=i) for i, d in enumerate(DAYS)}
 
 if "store" not in ss:
     ss.store = load_store()
-    ss.standing = []          # absences accepted earlier this week
+    ss.standing = []         
     ss.result = None
     ss.log = []
     ss.opt = 0
-    ss.ver = 0                # bumps to reset the table editors after a save
+    ss.ver = 0               
     ss.clock = "Real date"
 
 store: Store = ss.store
 esc = html.escape
 EFFECTIVE_DAY = REAL_DAY if ss.get("clock", "Real date") == "Real date" else ss.clock
-if store.today != EFFECTIVE_DAY:      # the day moved (midnight, or the demo clock): old results are stale
+if store.today != EFFECTIVE_DAY:      
     store.today = EFFECTIVE_DAY
     ss.result = None
 PRESETS = make_presets(store)
 if "msg" not in ss:
     ss.msg = next((p["message"] for p in PRESETS if not p["disabled"]), "")
 
-# --------------------------------------------------------------------------- style
 st.markdown("""
 <style>
 @import url('https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:ital,wght@0,400;0,700;1,400&family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,800&display=swap');
@@ -216,7 +207,6 @@ table.changes td.why{color:var(--soft);}
 </style>
 """, unsafe_allow_html=True)
 
-# --------------------------------------------------------------------------- helpers
 TODAY_I = DAYS.index(store.today)
 TOMORROW = DAYS[(TODAY_I + 1) % 7]
 AV_COLORS = ["#3B82C4", "#2E9E6B", "#7B5CC4", "#E08A2E", "#C2477A", "#1F8A9E", "#8A6D2E", "#5D6B8A"]
@@ -348,7 +338,6 @@ def reset():
 
 
 def record_covers(changes) -> None:
-    """Being called in on a day off counts towards someone's emergency load (fairness)."""
     for c in changes:
         if c.old is None and c.new:
             store.covers_this_week[c.emp] = store.covers_this_week.get(c.emp, 0) + 1
@@ -358,7 +347,6 @@ def new_absences(requests) -> list:
     return [r for r in requests if isinstance(r, Absence) and r not in ss.standing]
 
 
-# --------------------------------------------------------------------------- sidebar (settings only)
 from shiftfix.llm import has_llm_key, resolve_provider  # noqa: E402
 
 has_key = has_llm_key()
@@ -392,7 +380,6 @@ with st.sidebar:
             st.markdown(f"- {line}")
     st.caption("All staff, demand and rosters are simulated. No NymbleUp or customer data is used.")
 
-# --------------------------------------------------------------------------- header
 r = store.rules
 rule_chips = [
     f"Full-time {r.max_weekly_hours['FT']}h, part-time {r.max_weekly_hours['PT']}h a week",
@@ -419,7 +406,6 @@ st.markdown(f"""
 
 left, right = st.columns([0.47, 0.53], gap="large")
 
-# --------------------------------------------------------------------------- left: conversation
 with left:
     st.markdown("<div class='sec'>Message from the floor</div>", unsafe_allow_html=True)
     res = ss.result
@@ -509,7 +495,6 @@ with left:
                 ss.opt = 0
             st.rerun()
 
-# --------------------------------------------------------------------------- right: under the hood
 with right:
     res = ss.result
     st.markdown("<div class='sec'>How it decided</div>", unsafe_allow_html=True)
@@ -528,7 +513,6 @@ with right:
             for t in res.trace:
                 st.markdown(f"**{t['step']}** ({t['ms']} ms): {t['detail']}")
 
-# --------------------------------------------------------------------------- your store: team + demand
 def _start_update(label: str, rebuild: bool = False):
     with st.spinner("Checking the roster against your changes…"):
         ss.result = run_update(store, ss.standing, label=label, rebuild=rebuild)
@@ -618,7 +602,6 @@ with st.expander("Your store: team and staff needed per hour"):
                 ss.pop("fair", None)
                 st.rerun()
 
-# --------------------------------------------------------------------------- full width: roster
 res = ss.result
 if res is not None and res.status == "ok":
     rr = res.repair
