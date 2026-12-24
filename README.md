@@ -17,6 +17,8 @@ An AI-powered, fairness-aware workforce roster repair agent.
 **Live demo:** _add your Streamlit Cloud / HF Spaces URL here_ · All data is simulated.
 
 ---
+## Data flow with one real message
+<img width="473" height="361" alt="image" src="https://github.com/user-attachments/assets/9ccd0208-be6b-42a4-83ce-d935cfbd7669" />
 
 ## Why this exists
 
