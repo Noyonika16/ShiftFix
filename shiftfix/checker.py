@@ -17,9 +17,6 @@ from pydantic import BaseModel, Field
 from .domain import CLOSE_HOUR, DAYS, HOURS, OPEN_HOUR, SHIFTS, Roster, Store
 from .requests import Absence, AssignShift, EarlyLeave, LateArrival, StaffingChange
 
-# ------------------------------------------------------------------ checker-local re-derivations
-
-
 def _span(code) -> Optional[tuple[int, int]]:
     """Checker's own reading of a roster cell: a template code, or an adjusted 'start-end' shift
     (3 to 8 hours, inside opening hours). Deliberately not domain.shift_span."""
