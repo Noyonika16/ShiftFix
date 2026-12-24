@@ -1,29 +1,31 @@
-"""Core domain model: days, shift templates, employees, labour rules, store.
-
-Everything here is plain data. No solver and no LLM code lives in this module,
-so both the solver and the independent checker can depend on it.
-"""
-from __future__ import annotations
-
 import json
 from pathlib import Path
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-DAYS: list[str] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 DAY_NAMES = {
-    "Mon": "Monday", "Tue": "Tuesday", "Wed": "Wednesday", "Thu": "Thursday",
-    "Fri": "Friday", "Sat": "Saturday", "Sun": "Sunday",
+    "Mon": "Monday",
+    "Tue": "Tuesday",
+    "Wed": "Wednesday",
+    "Thu": "Thursday",
+    "Fri": "Friday",
+    "Sat": "Saturday",
+    "Sun": "Sunday",
 }
-OPEN_HOUR = 8     # store opens 08:00
-CLOSE_HOUR = 23   # store closes 23:00
-HOURS: list[int] = list(range(OPEN_HOUR, CLOSE_HOUR))  # hour h = [h:00, h+1:00)
+
+OPEN_HOUR = 8
+CLOSE_HOUR = 23
+HOURS = list(range(OPEN_HOUR, CLOSE_HOUR))
+
+MIN_SHIFT_HOURS = 3
+MAX_SHIFT_HOURS = 8
 
 Day = Literal["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 ShiftCode = Literal["M", "D", "E", "P"]
 
-# A roster maps employee id -> day -> shift code (or None = day off).
+# person -> day -> shift
 Roster = dict[str, dict[str, Optional[str]]]
 
 
@@ -34,18 +36,18 @@ class ShiftTemplate(BaseModel):
     end: int
 
     @property
-    def hours(self) -> int:
+    def hours(self):
         return self.end - self.start
 
-    def covers(self, hour: int) -> bool:
-        return self.start <= hour < self.end
-
     @property
-    def label(self) -> str:
+    def label(self):
         return f"{self.start:02d}–{self.end:02d}"
 
+    def covers(self, hour):
+        return self.start <= hour < self.end
 
-SHIFTS: dict[str, ShiftTemplate] = {
+
+SHIFTS = {
     "M": ShiftTemplate(code="M", name="Morning", start=8, end=16),
     "D": ShiftTemplate(code="D", name="Mid", start=11, end=19),
     "E": ShiftTemplate(code="E", name="Evening", start=15, end=23),
@@ -57,133 +59,145 @@ class Employee(BaseModel):
     id: str
     name: str
     contract: Literal["FT", "PT"]
-    pos: bool = Field(description="POS / cash-counter certified")
-    keyholder: bool = Field(description="Allowed to open and close the store")
-    unavailable_days: list[Day] = Field(default_factory=list)
+    pos: bool  # can bill
+    keyholder: bool
+    unavailable_days: list[Day] = []
 
 
 class Rules(BaseModel):
-    """Labour rules and store policy. Configurable; defaults are a plausible store policy,
-    not legal advice for any specific state's Shops & Establishments Act."""
-    max_weekly_hours: dict[str, int] = Field(default_factory=lambda: {"FT": 40, "PT": 24})
-    max_overtime_hours: int = 8          # manager-approved extra hours per person per week (40 contract + 8 = 48 cap)
-    min_rest_hours: int = 11             # between the end of one shift and the start of the next
-    min_days_off: int = 1                # per week
-    pos_every_open_hour: bool = True     # at least one POS-certified person on every open hour
-    keyholder_open_close: bool = True    # a keyholder must open and close
+    max_weekly_hours: dict[str, int] = {"FT": 40, "PT": 24}
+    max_overtime_hours: int = 8
+    min_rest_hours: int = 11
+    min_days_off: int = 1
+    pos_every_open_hour: bool = True
+    keyholder_open_close: bool = True
 
 
 class Store(BaseModel):
     name: str
     city: str
     simulated: bool = True
-    today: Day = "Wed"
+    today: Day = "Wed"  # app overrides
     employees: list[Employee]
-    rules: Rules = Field(default_factory=Rules)
-    # demand[day] = required headcount for each hour in HOURS (len 15)
-    demand: dict[str, list[int]]
+    rules: Rules = Rules()
+    demand: dict[str, list[int]]  # staff per hour
     roster: Roster
-    # Exceptions the manager has approved this week (persist across messages).
-    overtime_approved: dict[str, int] = Field(default_factory=dict)
-    # Each person's last shift of the PREVIOUS week (Sunday), so Sunday-close -> Monday-open rest
-    # is checked across the week boundary. None/missing = was off.
-    last_week_sunday: dict[str, Optional[str]] = Field(default_factory=dict)
-    # Fairness: emergency covers (called in on a day off) in the last 4 weeks (simulated history),
-    # plus covers accepted this week. Used as a soft objective only; never relaxes a hard rule.
-    cover_history: dict[str, int] = Field(default_factory=dict)
-    covers_this_week: dict[str, int] = Field(default_factory=dict)
+    overtime_approved: dict[str, int] = {}
+    last_week_sunday: dict[str, Optional[str]] = {}
+    cover_history: dict[str, int] = {}  # last 4 weeks
+    covers_this_week: dict[str, int] = {}
     fairness: Literal["fewest_changes", "spread_load"] = "spread_load"
 
-    def burden(self, emp_id: str) -> int:
-        return self.cover_history.get(emp_id, 0) + self.covers_this_week.get(emp_id, 0)
+    def burden(self, emp_id):
+        old_covers = self.cover_history.get(emp_id, 0)
+        new_covers = self.covers_this_week.get(emp_id, 0)
+        return old_covers + new_covers
 
-    def emp(self, emp_id: str) -> Employee:
-        for e in self.employees:
-            if e.id == emp_id:
-                return e
+    def emp(self, emp_id):
+        for employee in self.employees:
+            if employee.id == emp_id:
+                return employee
         raise KeyError(emp_id)
 
-    def max_hours(self, emp_id: str) -> int:
-        """Contract hours plus any overtime the manager already approved this week."""
-        return self.rules.max_weekly_hours[self.emp(emp_id).contract] + self.overtime_approved.get(emp_id, 0)
+    def max_hours(self, emp_id):
+        contract = self.emp(emp_id).contract
+        normal_hours = self.rules.max_weekly_hours[contract]
+        overtime = self.overtime_approved.get(emp_id, 0)
+        return normal_hours + overtime
 
     @classmethod
-    def load(cls, path: str | Path) -> "Store":
-        return cls.model_validate(json.loads(Path(path).read_text(encoding="utf-8")))
+    def load(cls, path):
+        text = Path(path).read_text(encoding="utf-8")
+        return cls.model_validate(json.loads(text))
 
-    def save(self, path: str | Path) -> None:
-        Path(path).write_text(self.model_dump_json(indent=2), encoding="utf-8")
-
-
-# A roster cell holds either a template code ("M", "D", "E", "P") or an ADJUSTED shift written
-# "start-end" in 24h hours, e.g. "16-23" when someone arrives an hour late for 15-23.
-MIN_SHIFT_HOURS = 3     # an adjusted shift shorter than this isn't worth calling someone in for
-MAX_SHIFT_HOURS = 8
+    def save(self, path):
+        text = self.model_dump_json(indent=2)
+        Path(path).write_text(text, encoding="utf-8")
 
 
-def custom_code(start: int, end: int) -> str:
+def custom_code(start, end):
     return f"{start}-{end}"
 
 
-def shift_span(code: str) -> Optional[tuple[int, int]]:
-    """(start, end) for a template or adjusted code; None if the code is invalid."""
+def shift_span(code):
     if code in SHIFTS:
-        return SHIFTS[code].start, SHIFTS[code].end
+        shift = SHIFTS[code]
+        return shift.start, shift.end
+
+    # like "16-23"
     parts = str(code).split("-")
-    if len(parts) == 2 and all(p.strip().isdigit() for p in parts):
-        a, b = int(parts[0]), int(parts[1])
-        if OPEN_HOUR <= a < b <= CLOSE_HOUR and MIN_SHIFT_HOURS <= b - a <= MAX_SHIFT_HOURS:
-            return a, b
+    if len(parts) != 2:
+        return None
+    if not parts[0].strip().isdigit() or not parts[1].strip().isdigit():
+        return None
+
+    start = int(parts[0])
+    end = int(parts[1])
+    inside_store_hours = OPEN_HOUR <= start < end <= CLOSE_HOUR
+    good_length = MIN_SHIFT_HOURS <= end - start <= MAX_SHIFT_HOURS
+
+    if inside_store_hours and good_length:
+        return start, end
     return None
 
 
-def is_shift(code) -> bool:
+def is_shift(code):
     return bool(code) and shift_span(code) is not None
 
 
-def shift_hours(code: str) -> int:
-    a, b = shift_span(code)
-    return b - a
+def shift_hours(code):
+    start, end = shift_span(code)
+    return end - start
 
 
-def shift_covers(code: str, hour: int) -> bool:
-    a, b = shift_span(code)
-    return a <= hour < b
+def shift_covers(code, hour):
+    start, end = shift_span(code)
+    return start <= hour < end
 
 
-def shift_label(code: Optional[str]) -> str:
+def shift_label(code):
     if not code:
         return "off"
-    a, b = shift_span(code)
-    return f"{a:02d}–{b:02d}"
+    start, end = shift_span(code)
+    return f"{start:02d}–{end:02d}"
 
 
-def shift_name(code: str) -> str:
-    return SHIFTS[code].name if code in SHIFTS else "Adjusted"
+def shift_name(code):
+    if code in SHIFTS:
+        return SHIFTS[code].name
+    return "Adjusted"
 
 
-def rest_ok(prev_shift: str, next_shift: str, min_rest: int) -> bool:
-    """Rest between prev_shift (day d) and next_shift (day d+1)."""
-    rest = (24 - shift_span(prev_shift)[1]) + shift_span(next_shift)[0]
+def rest_ok(prev_shift, next_shift, min_rest):
+    prev_end = shift_span(prev_shift)[1]
+    next_start = shift_span(next_shift)[0]
+    rest = (24 - prev_end) + next_start
     return rest >= min_rest
 
 
-def weekly_hours(roster: Roster, emp_id: str) -> int:
-    return sum(shift_hours(s) for s in roster[emp_id].values() if s)
+def weekly_hours(roster, emp_id):
+    total = 0
+    for shift in roster[emp_id].values():
+        if shift:
+            total += shift_hours(shift)
+    return total
 
 
-def staff_on(roster: Roster, day: str, hour: int, who: Optional[set[str]] = None) -> int:
-    n = 0
+def staff_on(roster, day, hour, who=None):
+    count = 0
     for emp_id, days in roster.items():
-        s = days.get(day)
-        if s and shift_covers(s, hour) and (who is None or emp_id in who):
-            n += 1
-    return n
+        if who is not None and emp_id not in who:
+            continue
+        shift = days.get(day)
+        if shift and shift_covers(shift, hour):
+            count += 1
+    return count
 
 
-def hour_label(start: int, end: int) -> str:
+def hour_label(start, end):
     return f"{start:02d}:00–{end:02d}:00"
 
 
-def next_day(day: str) -> str:
-    return DAYS[(DAYS.index(day) + 1) % 7]
+def next_day(day):
+    position = DAYS.index(day)
+    return DAYS[(position + 1) % 7]
