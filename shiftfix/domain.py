@@ -115,7 +115,6 @@ class Store(BaseModel):
         Path(path).write_text(self.model_dump_json(indent=2), encoding="utf-8")
 
 
-# --------------------------------------------------------------------------- shift codes
 # A roster cell holds either a template code ("M", "D", "E", "P") or an ADJUSTED shift written
 # "start-end" in 24h hours, e.g. "16-23" when someone arrives an hour late for 15-23.
 MIN_SHIFT_HOURS = 3     # an adjusted shift shorter than this isn't worth calling someone in for
