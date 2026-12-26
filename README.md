@@ -5,8 +5,6 @@ finds a legal roster with few changes, explains each change, and asks the affect
 
 **Live demo:** https://shiftfix-cx5ykaaooa8ku2pckapprux.streamlit.app/
 
-![A repaired roster with a reason for every change](screenshot.png)
-
 ## How it works
 
 | Step | Who does it | File |
@@ -80,14 +78,6 @@ To type your own messages, copy `.env.example` to `.env` and add a free Groq key
 | `python -m evals.milp` | CP-SAT against a second solver |
 | `python -m evals.fairness` | Whether emergency shifts are shared fairly |
 | `python -m pytest` | Everything else |
-
-- **Solver and checker, given the correct reading:** 89 of 89 right outcomes. This says nothing about the AI.
-- **CP-SAT and MILP:** the same answer in all 69 cases, and MILP was faster for very large teams
-  ([results](evals/solver_comparison.md)).
-- **Fairness:** more even in 27 of 50 random weeks and less even in 8, a small effect
-  ([results](evals/fairness_results.md)).
-- **Version 1, one run on 29 messages:** all 29 understood. The AI working alone broke a rule in 9 of the 19 rosters it
-  returned ([results](evals/results_v1.md)). Those messages were used while building, so they are not proof.
 
 ## Limits
 
