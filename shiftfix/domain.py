@@ -25,7 +25,6 @@ MAX_SHIFT_HOURS = 8
 Day = Literal["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 ShiftCode = Literal["M", "D", "E", "P"]
 
-# person -> day -> shift
 Roster = dict[str, dict[str, Optional[str]]]
 
 
@@ -59,7 +58,7 @@ class Employee(BaseModel):
     id: str
     name: str
     contract: Literal["FT", "PT"]
-    pos: bool  # can bill
+    pos: bool
     keyholder: bool
     unavailable_days: list[Day] = []
 
@@ -77,16 +76,19 @@ class Store(BaseModel):
     name: str
     city: str
     simulated: bool = True
-    today: Day = "Wed"  # app overrides
+    today: Day = "Wed"
+    now_hour: Optional[int] = None
     employees: list[Employee]
     rules: Rules = Rules()
-    demand: dict[str, list[int]]  # staff per hour
+    demand: dict[str, list[int]]
     roster: Roster
     overtime_approved: dict[str, int] = {}
     last_week_sunday: dict[str, Optional[str]] = {}
-    cover_history: dict[str, int] = {}  # last 4 weeks
+    cover_history: dict[str, int] = {}
     covers_this_week: dict[str, int] = {}
     fairness: Literal["fewest_changes", "spread_load"] = "spread_load"
+    shortfall_approved: dict[str, int] = {}
+    next_monday: dict[str, Optional[str]] = {}
 
     def burden(self, emp_id):
         old_covers = self.cover_history.get(emp_id, 0)
@@ -124,7 +126,6 @@ def shift_span(code):
         shift = SHIFTS[code]
         return shift.start, shift.end
 
-    # like "16-23"
     parts = str(code).split("-")
     if len(parts) != 2:
         return None

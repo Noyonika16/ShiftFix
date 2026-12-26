@@ -1,85 +1,14 @@
-"""Independent rule checker.
-
-Deliberately written WITHOUT importing the solver, and without sharing its helper
-logic: rest hours, on-duty counts, required headcount and absence overlap are all
-re-derived here from the raw data (shift start/end hours, the forecast table, the
-request fields). It shares only data definitions with the rest of the code, so a
-bug in a shared helper can't silently fool both the solver and the checker.
-tests/test_core.py cross-checks these against the solver-side helpers.
-"""
-from __future__ import annotations
-
 import re
-from typing import Iterable, Literal, Optional
+from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-from .domain import CLOSE_HOUR, DAYS, HOURS, OPEN_HOUR, SHIFTS, Roster, Store
+from .domain import CLOSE_HOUR, DAYS, HOURS, OPEN_HOUR, SHIFTS
 from .requests import Absence, AssignShift, EarlyLeave, LateArrival, StaffingChange
-
-def _span(code) -> Optional[tuple[int, int]]:
-    """Checker's own reading of a roster cell: a template code, or an adjusted 'start-end' shift
-    (3 to 8 hours, inside opening hours). Deliberately not domain.shift_span."""
-    if code in SHIFTS:
-        t = SHIFTS[code]
-        return t.start, t.end
-    m = re.fullmatch(r"\s*(\d{1,2})\s*-\s*(\d{1,2})\s*", str(code))
-    if not m:
-        return None
-    a, b = int(m.group(1)), int(m.group(2))
-    if OPEN_HOUR <= a < b <= CLOSE_HOUR and 3 <= b - a <= 8:
-        return a, b
-    return None
-
-
-def _label(code) -> str:
-    a, b = _span(code)
-    return f"{a:02d}:00–{b:02d}:00"
-
-
-def _rest_hours(prev_code: str, next_code: str) -> int:
-    """Hours between the end of prev_code (day d) and the start of next_code (day d+1)."""
-    return (24 - _span(prev_code)[1]) + _span(next_code)[0]
-
-
-def _on_duty(roster: Roster, day: str, hour: int, who: Optional[set] = None) -> int:
-    n = 0
-    for emp_id, days in roster.items():
-        code = days.get(day)
-        if code and _span(code)[0] <= hour < _span(code)[1] and (who is None or emp_id in who):
-            n += 1
-    return n
-
-
-def _required(store: Store, requests: list) -> dict[tuple[str, int], int]:
-    """Forecast headcount, overridden per hour by the highest staffing request covering it."""
-    need = {(d, h): store.demand[d][h - OPEN_HOUR] for d in DAYS for h in HOURS}
-    asked: dict[tuple[str, int], int] = {}
-    for r in requests:
-        if not isinstance(r, StaffingChange):
-            continue
-        for h in range(r.start_hour, r.end_hour):
-            base = store.demand[r.day][h - OPEN_HOUR]
-            if r.extra is not None:
-                target = max(0, base + r.extra)
-            else:
-                target = max(base, r.min_total)
-            asked[(r.day, h)] = max(asked.get((r.day, h), target), target)
-    need.update(asked)
-    return need
-
-
-def _absence_blocks(r: Absence, code: str) -> bool:
-    if r.start_hour is None:
-        return True
-    a, b = _span(code)
-    return a < r.end_hour and r.start_hour < b
-
-Category = Literal["labour", "policy", "coverage", "request", "format"]
 
 
 class Violation(BaseModel):
-    category: Category
+    category: str
     rule: str
     message: str
     employee: Optional[str] = None
@@ -88,153 +17,269 @@ class Violation(BaseModel):
 
 
 class Approvals(BaseModel):
-    """Exceptions a manager explicitly approved (never invented by the system)."""
-    overtime: dict[str, int] = Field(default_factory=dict)    # emp_id -> extra hours this week
-    shortfall: dict[str, int] = Field(default_factory=dict)   # "Sat-18" -> people short accepted
-
-    def is_empty(self) -> bool:
-        return not self.overtime and not self.shortfall
+    overtime: dict[str, int] = {}
+    shortfall: dict[str, int] = {}
 
 
-def check(store: Store, roster: Roster, requests: Iterable = (), approvals: Optional[Approvals] = None,
-          base: Optional[Roster] = None) -> list[Violation]:
-    """base: the roster before the change. If given, edits to days before today are violations."""
-    requests = list(requests)
-    approvals = approvals or Approvals()
-    rules = store.rules
-    v: list[Violation] = []
-    names = {e.id: e.name.split()[0] for e in store.employees}
+def span(code):
+    if code in SHIFTS:
+        return SHIFTS[code].start, SHIFTS[code].end
+    match = re.fullmatch(r"\s*(\d{1,2})\s*-\s*(\d{1,2})\s*", str(code))
+    if not match:
+        return None
+    start, end = int(match[1]), int(match[2])
+    if OPEN_HOUR <= start < end <= CLOSE_HOUR and 3 <= end - start <= 8:
+        return start, end
+    return None
 
-    # ---- format: every employee present, every day present, valid codes
-    for e in store.employees:
-        if e.id not in roster:
-            v.append(Violation(category="format", rule="missing_employee", employee=e.id,
-                               message=f"{names[e.id]} missing from roster"))
+
+def label(code):
+    start, end = span(code)
+    return f"{start:02d}:00–{end:02d}:00"
+
+
+def hours_of(shifts):
+    return sum(span(shift)[1] - span(shift)[0] for shift in shifts)
+
+
+def rest_hours(first, second):
+    return 24 - span(first)[1] + span(second)[0]
+
+
+def on_duty(roster, day, hour, people=None):
+    count = 0
+    for emp_id, days in roster.items():
+        shift = days.get(day)
+        if shift and span(shift)[0] <= hour < span(shift)[1] and (people is None or emp_id in people):
+            count += 1
+    return count
+
+
+def staff_needed(store, requests):
+    need = {(day, hour): store.demand[day][hour - OPEN_HOUR] for day in DAYS for hour in HOURS}
+    asked = {}
+    for request in requests:
+        if not isinstance(request, StaffingChange):
             continue
-        for d in DAYS:
-            s = roster[e.id].get(d)
-            if s is not None and _span(s) is None:
-                v.append(Violation(category="format", rule="bad_shift", employee=e.id, day=d,
-                                   message=f"{names[e.id]} {d}: unknown shift {s!r}"))
-    if any(x.category == "format" for x in v):
-        return v
-    for emp_id in roster:
-        if emp_id not in names:
-            v.append(Violation(category="format", rule="unknown_employee", employee=emp_id,
-                               message=f"unknown employee id {emp_id!r} in roster"))
-    if v:
-        return v
-
-    # ---- the past is fixed
-    if base is not None:
-        for e in store.employees:
-            for d in DAYS[:DAYS.index(store.today)]:
-                if roster[e.id].get(d) != base.get(e.id, {}).get(d):
-                    v.append(Violation(category="policy", rule="past_day", employee=e.id, day=d,
-                                       message=f"{names[e.id]}'s {d} shift was changed, but {d} already happened"))
-
-    # Daily rules apply from today on: days before today already happened (and are locked).
-    # Weekly totals (hours, days off) always count the whole week.
-    live = set(DAYS[DAYS.index(store.today):])
-
-    # ---- labour rules
-    for e in store.employees:
-        days = roster[e.id]
-        # standing availability
-        for d in e.unavailable_days:
-            if d in live and days.get(d):
-                v.append(Violation(category="labour", rule="availability", employee=e.id, day=d,
-                                   message=f"{names[e.id]} is not available on {d}"))
-        # weekly hours (+ approved overtime, itself capped)
-        hrs = sum(_span(s)[1] - _span(s)[0] for s in days.values() if s)
-        ot = approvals.overtime.get(e.id, 0) + store.overtime_approved.get(e.id, 0)
-        if ot > rules.max_overtime_hours:
-            v.append(Violation(category="labour", rule="overtime_cap", employee=e.id,
-                               message=f"{names[e.id]}: approved overtime {ot}h exceeds cap {rules.max_overtime_hours}h"))
-        limit = rules.max_weekly_hours[e.contract] + min(ot, rules.max_overtime_hours)
-        if hrs > limit:
-            v.append(Violation(category="labour", rule="max_hours", employee=e.id,
-                               message=f"{names[e.id]} scheduled {hrs}h > limit {limit}h"))
-        # rest across the week boundary: last week's Sunday -> this Monday
-        prev = store.last_week_sunday.get(e.id)
-        mon = days.get("Mon")
-        if "Mon" in live and prev and mon and _rest_hours(prev, mon) < rules.min_rest_hours:
-            v.append(Violation(category="labour", rule="min_rest", employee=e.id, day="Mon",
-                               message=f"{names[e.id]}: only {_rest_hours(prev, mon)}h rest between last Sunday's "
-                                       f"{_label(prev)} and Monday {_label(mon)} (min {rules.min_rest_hours}h)"))
-        # rest between consecutive days (within the week)
-        for i in range(len(DAYS) - 1):
-            a, b = days.get(DAYS[i]), days.get(DAYS[i + 1])
-            if DAYS[i + 1] in live and a and b and _rest_hours(a, b) < rules.min_rest_hours:
-                rest = _rest_hours(a, b)
-                v.append(Violation(category="labour", rule="min_rest", employee=e.id, day=DAYS[i + 1],
-                                   message=f"{names[e.id]}: only {rest}h rest between {DAYS[i]} {_label(a)} "
-                                           f"and {DAYS[i + 1]} {_label(b)} (min {rules.min_rest_hours}h)"))
-        # days off
-        worked = sum(1 for s in days.values() if s)
-        if 7 - worked < rules.min_days_off:
-            v.append(Violation(category="labour", rule="days_off", employee=e.id,
-                               message=f"{names[e.id]} works {worked} days, needs {rules.min_days_off} day(s) off"))
-
-    # ---- store policy
-    pos = {e.id for e in store.employees if e.pos}
-    keys = {e.id for e in store.employees if e.keyholder}
-    for d in DAYS:
-        if d not in live:
-            continue
-        if rules.pos_every_open_hour:
-            for h in HOURS:
-                if _on_duty(roster, d, h, pos) < 1:
-                    v.append(Violation(category="policy", rule="pos_cover", day=d, hour=h,
-                                       message=f"{d} {h:02d}:00 has no POS-certified cashier"))
-        if rules.keyholder_open_close:
-            if _on_duty(roster, d, OPEN_HOUR, keys) < 1:
-                v.append(Violation(category="policy", rule="keyholder_open", day=d, hour=OPEN_HOUR,
-                                   message=f"{d}: no keyholder to open at {OPEN_HOUR:02d}:00"))
-            if _on_duty(roster, d, CLOSE_HOUR - 1, keys) < 1:
-                v.append(Violation(category="policy", rule="keyholder_close", day=d, hour=CLOSE_HOUR - 1,
-                                   message=f"{d}: no keyholder to close at {CLOSE_HOUR:02d}:00"))
-
-    # ---- coverage (forecast + staffing requests)
-    req_hours = {(r.day, h) for r in requests if isinstance(r, StaffingChange) for h in range(r.start_hour, r.end_hour)}
-    for (d, h), need in _required(store, requests).items():
-        if d not in live:
-            continue
-        have = _on_duty(roster, d, h)
-        allowed_short = approvals.shortfall.get(f"{d}-{h}", 0)
-        if have + allowed_short < need:
-            cat = "request" if (d, h) in req_hours else "coverage"
-            v.append(Violation(category=cat, rule="coverage", day=d, hour=h,
-                               message=f"{d} {h:02d}:00 has {have} staff, needs {need}"))
-
-    # ---- explicit requests
-    for r in requests:
-        if isinstance(r, Absence):
-            for d in r.days:
-                s = roster.get(r.employee, {}).get(d)
-                if s and _absence_blocks(r, s):
-                    v.append(Violation(category="request", rule="absence", employee=r.employee, day=d,
-                                       message=f"{names.get(r.employee, r.employee)} is absent on {d} but scheduled {_label(s)}"))
-        elif isinstance(r, (LateArrival, EarlyLeave)):
-            s = roster.get(r.employee, {}).get(r.day)
-            if s and r.day in live:
-                lo = r.available_from if isinstance(r, LateArrival) else OPEN_HOUR
-                hi = r.available_until if isinstance(r, EarlyLeave) else CLOSE_HOUR
-                a, b = _span(s)
-                if a < lo or b > hi:
-                    when = f"arrives at {lo:02d}:00" if isinstance(r, LateArrival) else f"leaves at {hi:02d}:00"
-                    v.append(Violation(category="request", rule="late_arrival" if isinstance(r, LateArrival)
-                                       else "early_leave", employee=r.employee, day=r.day,
-                                       message=f"{names.get(r.employee, r.employee)} {when} on {r.day} but is "
-                                               f"scheduled {_label(s)}"))
-        elif isinstance(r, AssignShift):
-            s = roster.get(r.employee, {}).get(r.day)
-            if s != r.shift:
-                v.append(Violation(category="request", rule="assign", employee=r.employee, day=r.day,
-                                   message=f"{names.get(r.employee, r.employee)} should be on {r.day} {_label(r.shift)}, got {_label(s) if s else 'off'}"))
-    return v
+        for hour in range(request.start_hour, request.end_hour):
+            forecast = store.demand[request.day][hour - OPEN_HOUR]
+            if request.extra is not None:
+                target = max(0, forecast + request.extra)
+            else:
+                target = max(forecast, request.min_total)
+            asked[request.day, hour] = max(asked.get((request.day, hour), target), target)
+    need.update(asked)
+    return need
 
 
-def is_rule_clean(violations: list[Violation]) -> bool:
-    """No labour / policy / format violations (the things that must never break)."""
-    return not any(x.category in ("labour", "policy", "format") for x in violations)
+def absence_blocks(request, shift):
+    if request.start_hour is None:
+        return True
+    start, end = span(shift)
+    return start < request.end_hour and request.start_hour < end
+
+
+def hour_passed(store, day, hour):
+    return day == store.today and store.now_hour is not None and hour < store.now_hour
+
+
+def already_over(store):
+    notes = []
+    past_days = DAYS[:DAYS.index(store.today)]
+    for employee in store.employees:
+        days = store.roster[employee.id]
+        shifts = [days.get(day) for day in past_days if days.get(day)]
+        today = days.get(store.today)
+        if today and hour_passed(store, store.today, span(today)[0]):
+            shifts.append(today)
+        hours = hours_of(shifts)
+        limit = store.rules.max_weekly_hours[employee.contract] + store.overtime_approved.get(employee.id, 0)
+        if hours > limit:
+            notes.append(f"{employee.name}: {hours}h worked, limit {limit}h")
+        elif len(shifts) > 7 - store.rules.min_days_off:
+            notes.append(f"{employee.name}: {len(shifts)} days worked, no day off")
+    return notes
+
+
+class Checker:
+    def __init__(self, store, roster, requests, approvals, base):
+        self.store = store
+        self.rules = store.rules
+        self.roster = roster
+        self.requests = list(requests)
+        self.approvals = approvals or Approvals()
+        self.base = base
+        self.names = {employee.id: employee.name.split()[0] for employee in store.employees}
+        self.open_days = DAYS[DAYS.index(store.today):]
+        self.found = []
+        self.asked_today = set()
+        for request in self.requests:
+            if isinstance(request, StaffingChange):
+                continue
+            days = request.days if isinstance(request, Absence) else [request.day]
+            if store.today in days:
+                self.asked_today.add(request.employee)
+
+    def report(self, category, rule, message, employee=None, day=None, hour=None):
+        self.found.append(Violation(category=category, rule=rule, message=message, employee=employee, day=day, hour=hour))
+
+    def run(self):
+        self.check_format()
+        if self.found:
+            return self.found
+        if self.base is not None:
+            self.check_past()
+        for employee in self.store.employees:
+            self.check_person(employee)
+        self.check_shop()
+        self.check_staffing()
+        self.check_requests()
+        return self.found
+
+    def check_format(self):
+        for emp_id, name in self.names.items():
+            if emp_id not in self.roster:
+                self.report("format", "missing_employee", f"{name} missing from roster", emp_id)
+                continue
+            for day in DAYS:
+                shift = self.roster[emp_id].get(day)
+                if shift is not None and span(shift) is None:
+                    self.report("format", "bad_shift", f"{name} {day}: unknown shift {shift!r}", emp_id, day)
+        if self.found:
+            return
+        for emp_id in self.roster:
+            if emp_id not in self.names:
+                self.report("format", "unknown_employee", f"unknown employee id {emp_id!r} in roster", emp_id)
+
+    def check_past(self):
+        for emp_id, name in self.names.items():
+            for day in DAYS:
+                if day in self.open_days:
+                    break
+                if self.roster[emp_id].get(day) != self.base.get(emp_id, {}).get(day):
+                    self.report("policy", "past_day",
+                                f"{name}'s {day} shift was changed, but {day} already happened", emp_id, day)
+        today = self.store.today
+        for emp_id, name in self.names.items():
+            old = self.base.get(emp_id, {}).get(today)
+            new = self.roster[emp_id].get(today)
+            if emp_id in self.asked_today or old == new:
+                continue
+            if any(shift and hour_passed(self.store, today, span(shift)[0]) for shift in (old, new)):
+                self.report("policy", "already_started", f"{name}'s shift today was changed after it began", emp_id, today)
+
+    def check_person(self, employee):
+        emp_id, name = employee.id, self.names[employee.id]
+        days = self.roster[emp_id]
+        today = self.store.today
+        shift_today = days.get(today)
+        started = bool(shift_today) and emp_id not in self.asked_today and hour_passed(
+            self.store, today, span(shift_today)[0])
+        must_check = [day for day in self.open_days if not (started and day == today)]
+        finished = [days[day] for day in DAYS if days.get(day) and day not in must_check]
+
+        for day in employee.unavailable_days:
+            if day in must_check and days.get(day):
+                self.report("labour", "availability", f"{name} is not available on {day}", emp_id, day)
+
+        shifts = [shift for shift in days.values() if shift]
+        hours = hours_of(shifts)
+        most_overtime = self.rules.max_overtime_hours
+        overtime = self.approvals.overtime.get(emp_id, 0) + self.store.overtime_approved.get(emp_id, 0)
+        if overtime > most_overtime:
+            self.report("labour", "overtime_cap", f"{name}: approved overtime {overtime}h exceeds cap {most_overtime}h", emp_id)
+        limit = self.rules.max_weekly_hours[employee.contract] + min(overtime, most_overtime)
+        if hours > max(limit, hours_of(finished)):
+            self.report("labour", "max_hours", f"{name} scheduled {hours}h > limit {limit}h", emp_id)
+
+        if "Mon" in must_check:
+            self.check_rest(emp_id, "Mon", self.store.last_week_sunday.get(emp_id), days.get("Mon"),
+                            "last Sunday's", "Monday")
+        for day, next_day in zip(DAYS, DAYS[1:]):
+            if next_day in must_check:
+                self.check_rest(emp_id, next_day, days.get(day), days.get(next_day), day, next_day)
+        if "Sun" in must_check:
+            self.check_rest(emp_id, "Sun", days.get("Sun"), self.store.next_monday.get(emp_id), "Sunday", "next Monday")
+
+        most_days = max(7 - self.rules.min_days_off, len(finished))
+        if len(shifts) > most_days:
+            self.report("labour", "days_off",
+                        f"{name} works {len(shifts)} days, needs {self.rules.min_days_off} day(s) off", emp_id)
+
+    def check_rest(self, emp_id, day, first, second, first_day, second_day):
+        if not first or not second:
+            return
+        rest = rest_hours(first, second)
+        if rest < self.rules.min_rest_hours:
+            self.report("labour", "min_rest",
+                        f"{self.names[emp_id]}: only {rest}h rest between {first_day} {label(first)} "
+                        f"and {second_day} {label(second)} (min {self.rules.min_rest_hours}h)", emp_id, day)
+
+    def check_shop(self):
+        cashiers = {employee.id for employee in self.store.employees if employee.pos}
+        keyholders = {employee.id for employee in self.store.employees if employee.keyholder}
+        last_hour = CLOSE_HOUR - 1
+        for day in self.open_days:
+            if self.rules.pos_every_open_hour:
+                for hour in HOURS:
+                    if not hour_passed(self.store, day, hour) and on_duty(self.roster, day, hour, cashiers) < 1:
+                        self.report("policy", "pos_cover", f"{day} {hour:02d}:00 has no POS-certified cashier", day=day, hour=hour)
+            if self.rules.keyholder_open_close:
+                if not hour_passed(self.store, day, OPEN_HOUR) and on_duty(self.roster, day, OPEN_HOUR, keyholders) < 1:
+                    self.report("policy", "keyholder_open", f"{day}: no keyholder to open at {OPEN_HOUR:02d}:00",
+                                day=day, hour=OPEN_HOUR)
+                if on_duty(self.roster, day, last_hour, keyholders) < 1:
+                    self.report("policy", "keyholder_close", f"{day}: no keyholder to close at {CLOSE_HOUR:02d}:00",
+                                day=day, hour=last_hour)
+
+    def check_staffing(self):
+        asked = set()
+        for request in self.requests:
+            if isinstance(request, StaffingChange):
+                asked |= {(request.day, hour) for hour in range(request.start_hour, request.end_hour)}
+        for (day, hour), need in staff_needed(self.store, self.requests).items():
+            if day not in self.open_days or hour_passed(self.store, day, hour):
+                continue
+            have = on_duty(self.roster, day, hour)
+            key = f"{day}-{hour}"
+            allowed_short = self.approvals.shortfall.get(key, 0) + self.store.shortfall_approved.get(key, 0)
+            if have + allowed_short < need:
+                category = "request" if (day, hour) in asked else "coverage"
+                self.report(category, "coverage", f"{day} {hour:02d}:00 has {have} staff, needs {need}", day=day, hour=hour)
+
+    def check_requests(self):
+        for request in self.requests:
+            if isinstance(request, StaffingChange):
+                continue
+            emp_id = request.employee
+            name = self.names.get(emp_id, emp_id)
+            days = self.roster.get(emp_id, {})
+            if isinstance(request, Absence):
+                for day in request.days:
+                    shift = days.get(day)
+                    if shift and absence_blocks(request, shift):
+                        self.report("request", "absence", f"{name} is absent on {day} but scheduled {label(shift)}", emp_id, day)
+                continue
+
+            day = request.day
+            shift = days.get(day)
+            if isinstance(request, AssignShift):
+                if shift != request.shift:
+                    got = label(shift) if shift else "off"
+                    self.report("request", "assign", f"{name} should be on {day} {label(request.shift)}, got {got}", emp_id, day)
+            elif shift and day in self.open_days:
+                start, end = span(shift)
+                if isinstance(request, LateArrival) and start < request.available_from:
+                    self.report("request", "late_arrival", f"{name} arrives at {request.available_from:02d}:00 on {day} "
+                                f"but is scheduled {label(shift)}", emp_id, day)
+                if isinstance(request, EarlyLeave) and end > request.available_until:
+                    self.report("request", "early_leave", f"{name} leaves at {request.available_until:02d}:00 on {day} "
+                                f"but is scheduled {label(shift)}", emp_id, day)
+
+
+def check(store, roster, requests=(), approvals=None, base=None):
+    return Checker(store, roster, requests, approvals, base).run()
+
+
+def is_rule_clean(violations):
+    return not any(violation.category in ("labour", "policy", "format") for violation in violations)

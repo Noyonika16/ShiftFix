@@ -1,19 +1,3 @@
-"""ShiftFix eval harness.
-
-  python -m evals.run_eval --offline        # solver + checker only, gold parses (no API key needed)
-  python -m evals.run_eval                  # full: LLM parse + solver, AND the LLM-only baseline
-  python -m evals.run_eval --no-baseline    # skip the baseline to save tokens
-
-Writes evals/results.md (+ results.json). Report whatever numbers come out.
-"""
-from __future__ import annotations
-
-try:  # optional: load GROQ_API_KEY / OPENROUTER_API_KEY etc. from a local .env
-    from dotenv import load_dotenv
-    load_dotenv()
-except ImportError:
-    pass
-
 import argparse
 import json
 import statistics
@@ -21,167 +5,253 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from shiftfix.agent import run
+from dotenv import load_dotenv
+
 from shiftfix.checker import check, is_rule_clean
-from shiftfix.domain import Store
-from shiftfix.requests import (Absence, AssignShift, EarlyLeave, LateArrival, ParsedMessage, StaffingChange, ground,
-                               required_headcount)
+from shiftfix.llm import LLMClient
+from shiftfix.pipeline import find_fix, understand
+from shiftfix.requests import Absence, AssignShift, EarlyLeave, LateArrival, StaffingChange, required_headcount
+
+from .cases import get_cases
+from .rivals import ask_rival
 
 HERE = Path(__file__).parent
-STORE = Store.load(HERE.parent / "data" / "store.json")
+RIVALS = {"LLM alone": 1, "LLM + checker feedback (3 tries)": 3}
+PRICES = {"openai/gpt-oss-120b": (0.15, 0.60), "openai/gpt-oss-20b": (0.075, 0.30)}
 
 
-def atoms(requests: list, store: Store) -> Counter:
-    """Semantic fingerprint of a request list, so equivalent phrasings compare equal
-    (e.g. one absence for Fri+Sat == two one-day absences)."""
-    out: Counter = Counter()
+def facts_in(requests, shop):
+    facts = set()
     for r in requests:
         if isinstance(r, Absence):
-            for d in r.days:
-                out[("absent", r.employee, d, r.start_hour, r.end_hour)] += 1
+            facts |= {("absent", r.week, r.employee, d, r.start_hour, r.end_hour, r.permanent) for d in r.days}
         elif isinstance(r, AssignShift):
-            out[("assign", r.employee, r.day, r.shift)] += 1
-        elif isinstance(r, LateArrival):     # grounding has already turned "1 hour late" into a clock time
-            out[("from", r.employee, r.day, r.available_from)] += 1
+            facts.add(("assign", r.week, r.employee, r.day, r.shift))
+        elif isinstance(r, LateArrival):
+            facts.add(("from", r.week, r.employee, r.day, r.available_from))
         elif isinstance(r, EarlyLeave):
-            out[("until", r.employee, r.day, r.available_until)] += 1
-    need = required_headcount(store, [r for r in requests if isinstance(r, StaffingChange)])
-    base = required_headcount(store, [])
-    for k in need:
-        if need[k] != base[k]:
-            out[("need", k[0], k[1], need[k])] += 1
-    # dedupe repeated absences of the same atom
-    return Counter({k: 1 for k in out})
+            facts.add(("until", r.week, r.employee, r.day, r.available_until))
+    for week in ("this", "next"):
+        store = shop.store(week)
+        normal = required_headcount(store, [])
+        asked = required_headcount(store, [r for r in requests if isinstance(r, StaffingChange) and r.week == week])
+        facts |= {("need", week, day, hour, asked[day, hour]) for day, hour in asked if asked[day, hour] != normal[day, hour]}
+    return facts
 
 
-def gold_requests(case) -> tuple[list, bool]:
-    pm = ParsedMessage.model_validate(case["gold"])
-    reqs, issues, _ = ground(pm, STORE)
-    return reqs, bool(issues or not reqs)
+def people(requests):
+    return {r.employee for r in requests if hasattr(r, "employee")}
+
+
+def try_shiftfix(case, client, offline):
+    shop = case.shop()
+    correct = case.correct_requests(shop)
+    ready_answer = None
+    if offline:
+        ready_answer = case.correct_answer()
+        if case.has_unsupported:
+            ready_answer.unsupported = ["not supported"]
+    waited = getattr(client, "waited", 0)
+    start = time.time()
+    result = understand(case.message, shop.this_week, client, ready_answer, None, shop.next_week)
+    read_seconds = time.time() - start - (getattr(client, "waited", 0) - waited)
+
+    row = {"id": case.id, "lang": case.lang, "message": case.message, "expected": case.expected,
+           "status": result.status, "seconds": read_seconds, "error": result.error,
+           "parsed": result.parsed.model_dump() if result.parsed else None, "question": result.clarification}
+    should_solve = case.expected in ("ok", "infeasible")
+    did_solve = result.status == "ready"
+    right = did_solve and facts_in(result.new_requests, shop) == facts_in(correct, shop)
+    row["understood"] = right if should_solve else result.status == case.expected
+    if case.has_unsupported and not result.unsupported:
+        row["understood"] = False
+    row["confident_wrong"] = did_solve and not (should_solve and right)
+    row["wrong_person"] = did_solve and bool(people(result.new_requests) - people(correct))
+    row["needless_question"] = should_solve and result.status == "clarify"
+    row["failed"] = result.status == "error"
+
+    if did_solve:
+        week = "this" if any(r.week == "this" for r in result.new_requests) else "next"
+        store = shop.store(week)
+        result.new_requests = [r for r in result.new_requests if r.week == week]
+        find_fix(result, store)
+        row["status"] = result.status
+        wanted = [r for r in correct if r.week == week]
+        if result.status == "ok":
+            found = check(store, result.repair.roster, wanted, base=store.roster)
+            row["clean"], row["met"] = is_rule_clean(found), not found
+            row["changes"] = len(result.repair.changes)
+        elif result.status == "infeasible":
+            row["clean"] = all(is_rule_clean(o["violations"]) for o in result.options)
+            row["options"] = [o["title"] for o in result.options]
+    row["outcome_ok"] = row["status"] == case.expected
+    return row
+
+
+def try_rival(case, client, tries):
+    store, requests = case.to_solve()
+    answer = ask_rival(case.message, store, client, tries)
+    row = {"id": case.id, "expected": case.expected, "status": answer.status, "raw": answer.raw, "error": answer.error}
+    if answer.status == "ok":
+        found = check(store, answer.roster, requests, base=store.roster)
+        row["clean"], row["met"] = is_rule_clean(found), not found
+        row["broken_rules"] = sorted({v.rule for v in found if v.category in ("labour", "policy", "format")})
+    return row
+
+
+def wilson(good, total):
+    if not total:
+        return "–"
+    z, share = 1.96, good / total
+    middle = share + z * z / (2 * total)
+    spread = z * (share * (1 - share) / total + z * z / (4 * total * total)) ** 0.5
+    low, high = (middle - spread) / (1 + z * z / total), (middle + spread) / (1 + z * z / total)
+    return f"{100 * max(0, low):.0f}–{100 * min(1, high):.0f}%"
+
+
+def every_run(rows, key):
+    cases = {}
+    for row in rows:
+        cases[row["id"]] = cases.get(row["id"], True) and bool(row.get(key))
+    return sum(cases.values()), len(cases)
+
+
+def report(name, rows, rivals, info, offline=False):
+    runs = sorted({row["run"] for row in rows})
+    out = [f"# Results: {name}", "", *[f"- {line}" for line in info], "", "## ShiftFix", "",
+           "| Measure | Each run | Right in every run | 95% range |", "|---|---|---|---|"]
+
+    def add(label, key, chosen):
+        if not chosen:
+            return
+        each = []
+        for run in runs:
+            now = [row for row in chosen if row["run"] == run]
+            each.append(f"{sum(bool(r.get(key)) for r in now)}/{len(now)}")
+        good, total = every_run(chosen, key)
+        out.append(f"| {label} | {', '.join(each)} | {good}/{total} | {wilson(good, total)} |")
+
+    if not offline:
+        add("Understood the message", "understood", rows)
+    add("Right outcome", "outcome_ok", rows)
+    add("Plans with no broken rule", "clean", [r for r in rows if "clean" in r])
+    add("Possible requests fully met", "met", [r for r in rows if r["expected"] == "ok"])
+
+    if not offline:
+        out += reading_mistakes(rows)
+
+    for rival, results in rivals.items():
+        rosters = [r for r in results if r["status"] == "ok"]
+        possible = [r for r in results if r["expected"] == "ok"]
+        impossible = [r for r in results if r["expected"] == "infeasible"]
+        rules = Counter(rule for r in rosters for rule in r["broken_rules"])
+        out += ["", f"## Rival: {rival}", "", "| Measure | Result |", "|---|---|",
+                f"| Returned a roster | {len(rosters)}/{len(results)} |",
+                f"| Of those, broke a labour or policy rule | {sum(not r['clean'] for r in rosters)}/{len(rosters)} |",
+                f"| Of those, fully did what was asked | {sum(r['met'] for r in rosters)}/{len(rosters)} |",
+                f"| Refused something possible | {sum(r['status'] == 'impossible' for r in possible)}/{len(possible)} |",
+                f"| Refused something impossible (correct) | {sum(r['status'] == 'impossible' for r in impossible)}/{len(impossible)} |",
+                f"| No usable answer | {sum(r['status'] == 'error' for r in results)}/{len(results)} |",
+                f"| Rules broken | {', '.join(f'{rule} ×{n}' for rule, n in rules.most_common()) or 'none'} |"]
+
+    wrong = [r for r in rows if not r["understood"] or not r["outcome_ok"]]
+    out += ["", "## Every miss", ""]
+    out += [f"- run {r['run']}, {r['id']} ({r['lang']}): \"{r['message']}\" → {r['status']}, expected {r['expected']}"
+            for r in wrong] or ["None."]
+    return "\n".join(out) + "\n"
+
+
+def reading_mistakes(rows):
+    out = ["", "| Mistakes (lower is better) | Count over all runs |", "|---|---|"]
+    for label, key in [("**Confident but wrong** (the dangerous kind)", "confident_wrong"), ("Wrong person", "wrong_person"),
+                       ("Asked when it didn't need to", "needless_question"), ("Failed to answer", "failed")]:
+        out.append(f"| {label} | {sum(bool(r[key]) for r in rows)}/{len(rows)} |")
+    seconds = [r["seconds"] for r in rows]
+    out += ["", f"Time to read a message, without rate-limit waiting: middle {statistics.median(seconds):.2f} s, "
+            f"slowest {max(seconds):.2f} s."]
+
+    out += ["", "## By language", "", "| Language | Understood |", "|---|---|"]
+    for lang in sorted({r["lang"] for r in rows}):
+        chosen = [r for r in rows if r["lang"] == lang]
+        out.append(f"| {lang} | {sum(bool(r['understood']) for r in chosen)}/{len(chosen)} |")
+    return out
+
+
+def run_model(cases, model, args):
+    client = None if args.offline else LLMClient(model=model)
+    rows, rivals = [], {}
+    for run in range(1, args.repeats + 1):
+        for case in cases:
+            row = try_shiftfix(case, client, args.offline)
+            rows.append({"run": run, **row})
+            print(f"run {run} {case.id} {'ok  ' if row['understood'] else 'MISS'} {row['status']}", flush=True)
+    tokens = (client.tokens_in, client.tokens_out) if client else (0, 0)
+
+    if client and not args.no_rivals:
+        rivals = {name: [] for name in RIVALS}
+        for case in cases:
+            next_week = any(request.get("week") == "next" for request in case.requests)
+            if case.expected not in ("ok", "infeasible") or case.has_unsupported or next_week:
+                continue
+            for name, tries in RIVALS.items():
+                rivals[name].append(try_rival(case, client, tries))
+                print(f"{name}: {case.id} {rivals[name][-1]['status']}", flush=True)
+    return client, rows, rivals, tokens
+
+
+def describe_run(client, cases, rows, tokens, args):
+    info = [f"Date: {time.strftime('%Y-%m-%d %H:%M')}"]
+    if client:
+        info.append(f"Model: `{client.model}` on {client.provider}, output format: {client.formats[0]}")
+    else:
+        info.append("OFFLINE: the correct answers were given. This tests the solver and checker, NOT the AI.")
+    info += [f"{len(cases)} messages, {args.repeats} run(s) each",
+             "Simulated shops, made-up messages. This is not a guarantee for real shops."]
+    if client:
+        tokens_in, tokens_out = tokens[0] / len(rows), tokens[1] / len(rows)
+        cost = ""
+        if client.model in PRICES:
+            price_in, price_out = PRICES[client.model]
+            dollars = (tokens_in * price_in + tokens_out * price_out) / 1000
+            cost = f", about ${dollars:.2f} per 1,000 messages at list price"
+        info.append(f"Tokens per message: {tokens_in:.0f} in, {tokens_out:.0f} out{cost}")
+    return info
 
 
 def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--offline", action="store_true", help="use gold parses; no LLM calls")
-    ap.add_argument("--no-baseline", action="store_true")
-    ap.add_argument("--model", default=None)
-    ap.add_argument("--limit", type=int, default=None)
-    args = ap.parse_args()
+    load_dotenv()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--set", choices=["dev", "holdout", "all"], default="all")
+    parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--no-rivals", action="store_true")
+    parser.add_argument("--repeats", type=int, default=1)
+    parser.add_argument("--models", nargs="+", default=[None])
+    parser.add_argument("--limit", type=int)
+    args = parser.parse_args()
+    cases = get_cases(args.set)[:args.limit]
 
-    cases = [json.loads(l) for l in (HERE / "cases.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-    if args.limit:
-        cases = cases[: args.limit]
-    client = None
-    if not args.offline:
-        from shiftfix.llm import LLMClient
-        client = LLMClient(model=args.model)
-        print(f"Using {client.model} via {client.provider}, reasoning effort: {client.effort or 'provider default'}")
-
-    rows = []
-    for c in cases:
-        gold_reqs, gold_is_clarify = gold_requests(c)
-        row = {"id": c["id"], "lang": c["lang"], "message": c["message"], "expected": c["expected"]}
-
-        # ---------------- ShiftFix
-        t = time.time()
-        override = ParsedMessage.model_validate(c["gold"]) if args.offline else None
-        r = run(c["message"], STORE, client, parsed_override=override)
-        row["sf_ms"] = int((time.time() - t) * 1000)
-        row["sf_status"] = r.status
-        row["sf_outcome_ok"] = r.status == c["expected"]
-        if r.status in ("ok", "infeasible") and not gold_is_clarify:
-            row["parse_ok"] = atoms(r.requests, STORE) == atoms(gold_reqs, STORE)
-        else:
-            row["parse_ok"] = (r.status == "clarify") == gold_is_clarify
-        if r.status == "ok":
-            v = check(STORE, r.repair.roster, gold_reqs, base=STORE.roster)  # audited against what the manager ACTUALLY asked
-            row["sf_rule_clean"] = is_rule_clean(v)
-            row["sf_request_met"] = not any(x.category in ("request", "coverage") for x in v)
-            row["sf_changes"] = len(r.repair.changes)
-            row["sf_violations"] = [x.message for x in v]
-        elif r.status == "infeasible":
-            row["sf_rule_clean"] = all(is_rule_clean(o["violations"]) for o in r.options)
-            row["sf_options"] = [o["title"] for o in r.options]
-        if r.error:
-            row["sf_error"] = r.error
-
-        # ---------------- LLM-only baseline
-        if client is not None and not args.no_baseline and not gold_is_clarify:
-            from shiftfix.baseline import llm_only_edit
-            b = llm_only_edit(c["message"], STORE, client)
-            row["bl_status"], row["bl_ms"] = b.status, b.ms
-            if b.status == "ok":
-                v = check(STORE, b.roster, gold_reqs, base=STORE.roster)
-                row["bl_rule_clean"] = is_rule_clean(v)
-                row["bl_request_met"] = not any(x.category in ("request", "coverage") for x in v)
-                row["bl_violations"] = [x.message for x in v][:8]
-                row["bl_changes"] = sum(1 for e in STORE.roster for d in STORE.roster[e]
-                                        if b.roster.get(e, {}).get(d) != STORE.roster[e][d])
-            if b.error:
-                row["bl_error"] = b.error
-        rows.append(row)
-        print(f"{c['id']} expected={c['expected']:<10} shiftfix={r.status:<10} parse={'ok' if row['parse_ok'] else 'MISS'}"
-              + (f" baseline={row.get('bl_status')} clean={row.get('bl_rule_clean')}" if "bl_status" in row else ""))
-
-    (HERE / ("results_offline.json" if args.offline else "results.json")).write_text(json.dumps(rows, indent=2), encoding="utf-8")
-    md = report(rows, args, client)
-    (HERE / ("results_offline.md" if args.offline else "results.md")).write_text(md, encoding="utf-8")
-    print("\n" + md)
-
-
-def pct(a, b):
-    return f"{a}/{b}" + (f" ({100 * a / b:.0f}%)" if b else "")
-
-
-def report(rows, args, client) -> str:
-    n = len(rows)
-    feas = [r for r in rows if r["expected"] == "ok"]
-    infe = [r for r in rows if r["expected"] == "infeasible"]
-    if args.offline:
-        mode = "OFFLINE (gold parses, LLM skipped)"
-    else:
-        effort = client.effort or "default"
-        mode = (f"online, model `{client.model}` via {client.provider}, reasoning effort {effort} "
-                "(same for ShiftFix and baseline)")
-    out = ["# ShiftFix eval results", "",
-           f"- Cases: {n} ({len(feas)} feasible, {len(infe)} impossible, {n - len(feas) - len(infe)} need clarification)",
-           f"- Mode: {mode}",
-           f"- Date: {time.strftime('%Y-%m-%d %H:%M')}", "",
-           "## ShiftFix", "", "| Metric | Result |", "|---|---|"]
-    if not args.offline:
-        out.append(f"| Parse correct (semantic match to gold) | {pct(sum(r['parse_ok'] for r in rows), n)} |")
-    out.append(f"| Outcome correct (fixed / flagged impossible / asked) | {pct(sum(r['sf_outcome_ok'] for r in rows), n)} |")
-    sf_out = [r for r in rows if r["sf_status"] in ("ok", "infeasible")]
-    out.append(f"| Outputs with 0 labour/policy violations (independent checker) | "
-               f"{pct(sum(bool(r.get('sf_rule_clean')) for r in sf_out), len(sf_out))} |")
-    ok_rows = [r for r in rows if r["sf_status"] == "ok"]
-    if ok_rows:
-        out.append(f"| Fixed rosters that fully meet the manager's request | {pct(sum(r['sf_request_met'] for r in ok_rows), len(ok_rows))} |")
-        out.append(f"| Median changes per fix | {statistics.median(r['sf_changes'] for r in ok_rows)} |")
-    out.append(f"| Impossible requests correctly refused, with legal options | "
-               f"{pct(sum(r['sf_status'] == 'infeasible' and bool(r.get('sf_options')) for r in infe), len(infe))} |")
-    out.append(f"| Median latency | {statistics.median(r['sf_ms'] for r in rows) / 1000:.1f}s |")
-    bl = [r for r in rows if "bl_status" in r]
-    if bl:
-        bl_ros = [r for r in bl if r["bl_status"] == "ok"]
-        out += ["", "## LLM-only baseline (same model edits the roster directly)", "",
-                "| Metric | Result |", "|---|---|",
-                f"| Returned a roster | {pct(len(bl_ros), len(bl))} |",
-                f"| Rosters with 1+ labour/policy violations | {pct(sum(not r['bl_rule_clean'] for r in bl_ros), len(bl_ros))} |",
-                f"| Rosters that fully meet the request | {pct(sum(r['bl_request_met'] for r in bl_ros), len(bl_ros))} |",
-                f"| Impossible requests correctly refused | {pct(sum(r['bl_status'] == 'impossible' for r in bl if r['expected'] == 'infeasible'), sum(r['expected'] == 'infeasible' for r in bl))} |",
-                f"| Feasible requests wrongly refused | {pct(sum(r['bl_status'] == 'impossible' for r in bl if r['expected'] == 'ok'), sum(r['expected'] == 'ok' for r in bl))} |",
-                f"| Unparseable / error outputs | {pct(sum(r['bl_status'] == 'error' for r in bl), len(bl))} |"]
-        if bl_ros:
-            out.append(f"| Median cells changed | {statistics.median(r['bl_changes'] for r in bl_ros)} |")
-    out += ["", "## Per case", "", "| id | lang | expected | ShiftFix | parse | baseline |", "|---|---|---|---|---|---|"]
-    for r in rows:
-        blc = ""
-        if "bl_status" in r:
-            blc = r["bl_status"] + ("" if r["bl_status"] != "ok" else (" clean" if r["bl_rule_clean"] else " **breaks rules**"))
-        out.append(f"| {r['id']} | {r['lang']} | {r['expected']} | {r['sf_status']} | "
-                   f"{'ok' if r['parse_ok'] else '**miss**'} | {blc} |")
-    return "\n".join(out) + "\n"
+    comparison = ["# Model comparison", "", "| Model | Understood in every run | Confident but wrong | Middle time | Cost |",
+                  "|---|---|---|---|---|"]
+    for model in args.models:
+        client, rows, rivals, tokens = run_model(cases, model, args)
+        info = describe_run(client, cases, rows, tokens, args)
+        name = args.set + ("_offline" if args.offline else "")
+        if len(args.models) > 1:
+            name += "_" + model.replace("/", "-")
+        text = report(name, rows, rivals, info, args.offline)
+        data = {"info": info, "shiftfix": rows, "rivals": rivals}
+        (HERE / f"results_{name}.md").write_text(text, encoding="utf-8")
+        (HERE / f"results_{name}.json").write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+        print("\n" + text)
+        if client:
+            good, total = every_run(rows, "understood")
+            wrong = sum(row["confident_wrong"] for row in rows)
+            seconds = statistics.median(row["seconds"] for row in rows)
+            comparison.append(f"| {client.model} | {good}/{total} | {wrong}/{len(rows)} | {seconds:.2f} s | {info[-1]} |")
+    if len(args.models) > 1:
+        text = "\n".join(comparison) + "\n"
+        (HERE / "model_comparison.md").write_text(text, encoding="utf-8")
+        print(text)
 
 
 if __name__ == "__main__":

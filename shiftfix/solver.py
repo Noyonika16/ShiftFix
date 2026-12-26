@@ -1,59 +1,32 @@
-"""CP-SAT roster repair.
-
-Three jobs:
-1. repair():   apply the manager's requests to the CURRENT roster with the fewest,
-               least-disruptive changes, never breaking a labour rule.
-2. conflict(): if that is impossible, find a minimal set of rules/requests that
-               collide (via assumption literals + SufficientAssumptionsForInfeasibility,
-               then deletion-based shrinking to a minimal core).
-3. options():  compute the legal ways out (approve overtime, accept understaffing,
-               drop one of the manager's explicit requests) with exact numbers.
-
-Labour rules (rest, days off, availability, absences) are never offered as relaxable.
-"""
-from __future__ import annotations
-
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Optional
 
 from ortools.sat.python import cp_model
 
 from .checker import Approvals
-from .domain import (CLOSE_HOUR, DAYS, HOURS, MIN_SHIFT_HOURS, OPEN_HOUR, SHIFTS, Roster, Store, custom_code,
-                     rest_ok, shift_covers, shift_hours, shift_span)
-from .requests import PARTIAL, Absence, AssignShift, StaffingChange, required_headcount
+from .domain import (CLOSE_HOUR, DAYS, HOURS, MIN_SHIFT_HOURS, OPEN_HOUR, SHIFTS, custom_code, rest_ok,
+                     shift_covers, shift_hours, shift_span)
+from .requests import PARTIAL, Absence, AssignShift, StaffingChange, asks_about_today, required_headcount
 
-W_RELAX = 100_000_000   # every hour of overtime / person-hour short is far worse than any reshuffle
-W_CHANGE = 1_000      # per unit of disruption
-# Disruption cost of one roster cell change. Primary goal: fewest changed cells (10 each);
-# tie-break by how much the change hurts the employee.
-COST_CALL_IN = 12     # day off -> working (ruins a planned day off)
-COST_CANCEL = 11      # working -> off (they lose a paid shift)
-COST_MOVE = 10        # shift -> different shift, same day
+COST_CALL_IN = 12_000
+COST_CANCEL = 11_000
+COST_MOVE = 10_000
+COST_BEND_RULE = 100_000_000
+COST_PER_PAST_COVER = {"spread_load": 6_000, "fewest_changes": 50}
 
-# Fairness (soft only): each recent emergency cover someone has done makes calling them in again cost
-# extra. "spread_load": one cover = 0.6 of a roster change (a change is ~10,000), so the solver will
-# accept extra changes to protect someone who has covered a lot. "fewest_changes": fairness only breaks
-# ties. See evals/fairness_results.md for the weight sweep behind this default.
-W_FAIR = {"spread_load": 6_000, "fewest_changes": 50}
-
-RELAXABLE = {"hours", "cover", "staffing", "assign"}  # "partial" (late/early) is a fact, like an absence
+CAN_BEND = {"hours", "cover", "staffing", "assign"}
 
 
 @dataclass(frozen=True)
 class Tag:
-    """A named group of constraints that can appear in a conflict explanation."""
-    kind: str                     # avail|absence|assign|hours|rest|dayoff|pos|key_open|key_close|cover|staffing
+    kind: str
     emp: Optional[str] = None
     day: Optional[str] = None
     hour: Optional[int] = None
     req: Optional[int] = None
-
-    @property
-    def relaxable(self) -> bool:
-        return self.kind in RELAXABLE
 
 
 @dataclass
@@ -64,7 +37,7 @@ class Change:
     new: Optional[str]
 
     @property
-    def kind(self) -> str:
+    def kind(self):
         if self.old is None:
             return "call_in"
         if self.new is None:
@@ -74,365 +47,430 @@ class Change:
 
 @dataclass
 class Option:
-    kind: str                       # overtime | shortfall | drop_request | combined
+    kind: str
     approvals: Approvals
-    roster: Roster
-    changes: list[Change]
-    dropped: list[int] = field(default_factory=list)
-    overtime_hours: int = 0
-    short_person_hours: int = 0
-    proven_minimal: bool = False    # solver proved no smaller overtime/shortfall/disruption exists
+    roster: dict
+    changes: list
+    dropped: list
+    overtime_hours: int
+    short_person_hours: int
+    proven_minimal: bool
 
 
 @dataclass
 class RepairResult:
-    status: str                     # "ok" | "infeasible" | "error"
-    roster: Optional[Roster] = None
-    changes: list[Change] = field(default_factory=list)
-    core: list[Tag] = field(default_factory=list)
-    options: list[Option] = field(default_factory=list)
-    trace: list[dict] = field(default_factory=list)
+    status: str
+    roster: Optional[dict] = None
+    changes: list = field(default_factory=list)
+    core: list = field(default_factory=list)
+    options: list = field(default_factory=list)
+    trace: list = field(default_factory=list)
     error: Optional[str] = None
+    proven: bool = True
 
 
-def diff(old: Roster, new: Roster) -> list[Change]:
-    out = []
-    for e in new:
-        for d in DAYS:
-            a, b = old.get(e, {}).get(d), new[e].get(d)
-            if a != b:
-                out.append(Change(e, d, a, b))
-    out.sort(key=lambda c: (DAYS.index(c.day), c.emp))
-    return out
+def diff(old, new):
+    changes = []
+    for emp_id in new:
+        for day in DAYS:
+            before = old.get(emp_id, {}).get(day)
+            after = new[emp_id].get(day)
+            if before != after:
+                changes.append(Change(emp_id, day, before, after))
+    changes.sort(key=lambda change: (DAYS.index(change.day), change.emp))
+    return changes
 
 
-class _Model:
-    def __init__(self, store: Store, requests: list, base: Optional[Roster], *, assume: bool,
-                 relax_hours: bool = False, relax_cover: bool = False, drop: frozenset = frozenset(),
-                 minimize_changes: bool = True):
-        self.store, self.requests, self.base = store, requests, base
-        self.assume = assume
-        self.m = cp_model.CpModel()
-        self.lits: dict[Tag, cp_model.IntVar] = {}
-        self.ot: dict[str, cp_model.IntVar] = {}
-        self.short: dict[tuple[str, int], cp_model.IntVar] = {}
-        m, rules = self.m, store.rules
-        E = [e.id for e in store.employees]
-        active = [(i, r) for i, r in enumerate(requests) if i not in drop]
+class RosterModel:
+    def __init__(self, store, requests, base, name_rules, bend_hours=False, bend_cover=False, skip=(),
+                 minimize_changes=True):
+        self.store = store
+        self.rules = store.rules
+        self.base = base
+        self.name_rules = name_rules
+        self.requests = [(i, request) for i, request in enumerate(requests) if i not in skip]
+        self.people = [employee.id for employee in store.employees]
+        self.today = store.today
+        self.open_days = DAYS[DAYS.index(self.today):]
+        self.model = cp_model.CpModel()
+        self.switches_by_rule = {}
+        self.overtime = {}
+        self.short = {}
 
-        # Allowed shift codes per (person, day): the 4 templates, plus ADJUSTED versions where someone
-        # arrives late / leaves early (e.g. 15-23 trimmed to 16-23), plus any adjusted shift already on
-        # the roster. Late/early is never treated as an absence.
-        windows: dict[tuple[str, str], tuple[int, int]] = {}
-        for _, r in active:
-            if isinstance(r, PARTIAL):
-                lo, hi = r.window()
-                plo, phi = windows.get((r.employee, r.day), (OPEN_HOUR, CLOSE_HOUR))
-                windows[r.employee, r.day] = (max(lo, plo), min(hi, phi))
-        self.codes: dict[tuple[str, str], list[str]] = {}
-        self.equiv: dict[tuple[str, str], Optional[str]] = {}   # the "same shift, adjusted as asked"
-        for e in E:
-            for d in DAYS:
-                codes = list(SHIFTS)
-                b = base[e].get(d) if base is not None else None
-                if b and b not in codes:
-                    codes.append(b)
-                eq = b
-                if (e, d) in windows:
-                    lo, hi = windows[e, d]
-                    for c in list(SHIFTS) + ([b] if b and b not in SHIFTS else []):
-                        a, z = shift_span(c)
-                        ta, tz = max(a, lo), min(z, hi)
-                        if tz - ta >= MIN_SHIFT_HOURS and (ta, tz) != (a, z):
-                            cc = custom_code(ta, tz)
-                            if cc not in codes:
-                                codes.append(cc)
-                            if c == b:
-                                eq = cc
-                    if b and eq == b and not (lo <= shift_span(b)[0] and shift_span(b)[1] <= hi):
-                        eq = None      # nothing of their shift survives the window
-                self.codes[e, d] = codes
-                self.equiv[e, d] = eq
-        C = self.codes
-        self.x = x = {(e, d, c): m.NewBoolVar(f"x_{e}_{d}_{c}") for e in E for d in DAYS for c in C[e, d]}
-        work = {(e, d): sum(x[e, d, c] for c in C[e, d]) for e in E for d in DAYS}
-        for e in E:
-            for d in DAYS:
-                m.AddAtMostOne(x[e, d, c] for c in C[e, d])
-        # Days before today already happened: they are fixed, not repairable, and daily rules are
-        # only enforced from today on (a rule edited mid-week can't make Monday retroactively illegal).
-        # Weekly totals (hours, days off) still count the whole week.
-        live = DAYS[DAYS.index(store.today):] if base is not None else list(DAYS)
-        if base is not None:
-            for d in DAYS[:DAYS.index(store.today)]:
-                for e in E:
-                    for c in C[e, d]:
-                        m.Add(x[e, d, c] == (1 if base[e].get(d) == c else 0))
+        self.list_possible_shifts()
+        self.make_switches()
+        self.lock_finished_shifts()
+        self.add_people_rules()
+        self.add_hour_limits(bend_hours)
+        self.add_rest_rules()
+        self.add_days_off()
+        self.add_shop_rules()
+        self.add_staff_needed(bend_cover)
+        self.add_cost(minimize_changes)
 
-        def on(d, h, who=None):
-            return sum(x[e, d, c] for e in E if who is None or e in who for c in C[e, d] if shift_covers(c, h))
-
-        # standing availability
-        for emp in store.employees:
-            for d in emp.unavailable_days:
-                if d in live:
-                    self._en(m.Add(work[emp.id, d] == 0), Tag("avail", emp=emp.id, day=d))
-        # absences from the message
-        for i, r in active:
-            if isinstance(r, Absence):
-                for d in r.days:
-                    for c in C[r.employee, d]:
-                        if r.blocks(c):
-                            self._en(m.Add(x[r.employee, d, c] == 0), Tag("absence", emp=r.employee, req=i))
-        # late arrival / early leave: only shifts inside the window
-        for i, r in active:
-            if isinstance(r, PARTIAL):
-                lo, hi = r.window()
-                for c in C[r.employee, r.day]:
-                    a, z = shift_span(c)
-                    if a < lo or z > hi:
-                        self._en(m.Add(x[r.employee, r.day, c] == 0), Tag("partial", emp=r.employee, day=r.day, req=i))
-        # explicit assignments
-        for i, r in active:
-            if isinstance(r, AssignShift):
-                self._en(m.Add(x[r.employee, r.day, r.shift] == 1),
-                         Tag("assign", emp=r.employee, day=r.day, req=i))
-        # weekly hours
-        self.hours = {}
-        for e in E:
-            hrs = sum(shift_hours(c) * x[e, d, c] for d in DAYS for c in C[e, d])
-            self.hours[e] = hrs
-            cap = store.max_hours(e)
-            if relax_hours:
-                room = max(0, rules.max_overtime_hours - store.overtime_approved.get(e, 0))
-                self.ot[e] = m.NewIntVar(0, room, f"ot_{e}")
-                m.Add(hrs <= cap + self.ot[e])
-            else:
-                self._en(m.Add(hrs <= cap), Tag("hours", emp=e))
-        # minimum rest across the week boundary (last week's Sunday -> Monday)
-        if "Mon" in live:
-            for e in E:
-                prev = store.last_week_sunday.get(e)
-                for b in C[e, "Mon"]:
-                    if prev and not rest_ok(prev, b, rules.min_rest_hours):
-                        self._en(m.Add(x[e, "Mon", b] == 0), Tag("rest", emp=e))
-        # minimum rest between consecutive days
-        for e in E:
-            for i in range(len(DAYS) - 1):
-                d1, d2 = DAYS[i], DAYS[i + 1]
-                if d2 not in live:
-                    continue
-                for a in C[e, d1]:
-                    for b in C[e, d2]:
-                        if not rest_ok(a, b, rules.min_rest_hours):
-                            self._en(m.AddBoolOr([x[e, d1, a].Not(), x[e, d2, b].Not()]), Tag("rest", emp=e))
-        # days off
-        for e in E:
-            self._en(m.Add(sum(work[e, d] for d in DAYS) <= 7 - rules.min_days_off), Tag("dayoff", emp=e))
-        # store policy
-        pos = {e.id for e in store.employees if e.pos}
-        keys = {e.id for e in store.employees if e.keyholder}
-        for d in live:
-            if rules.pos_every_open_hour:
-                for h in HOURS:
-                    self._en(m.Add(on(d, h, pos) >= 1), Tag("pos", day=d, hour=h))
-            if rules.keyholder_open_close:
-                self._en(m.Add(on(d, OPEN_HOUR, keys) >= 1), Tag("key_open", day=d))
-                self._en(m.Add(on(d, CLOSE_HOUR - 1, keys) >= 1), Tag("key_close", day=d))
-        # coverage: forecast + staffing requests
-        need = required_headcount(store, [r for _, r in active])
-        covering: dict[tuple[str, int], list[int]] = {}
-        for i, r in active:
-            if isinstance(r, StaffingChange):
-                for h in range(r.start_hour, r.end_hour):
-                    covering.setdefault((r.day, h), []).append(i)
-        for d in live:
-            for h in HOURS:
-                fc = store.demand[d][h - OPEN_HOUR]
-                if relax_cover:
-                    self.short[d, h] = m.NewIntVar(0, need[d, h], f"short_{d}_{h}")
-                    m.Add(on(d, h) + self.short[d, h] >= need[d, h])
-                    continue
-                self._en(m.Add(on(d, h) >= min(fc, need[d, h])), Tag("cover", day=d, hour=h))
-                for i in covering.get((d, h), []):
-                    tgt = requests[i].target(fc)
-                    if tgt > min(fc, need[d, h]):
-                        self._en(m.Add(on(d, h) >= tgt), Tag("staffing", day=d, req=i))
-
-        # objective
-        obj = []
-        w_fair = W_FAIR.get(store.fairness, 0)
-        if base is not None and minimize_changes:
-            for e in E:
-                burden = store.burden(e)
-                for d in DAYS:
-                    b = base[e].get(d)
-                    eq = self.equiv[e, d]
-                    if b is None:
-                        obj.append((W_CHANGE * COST_CALL_IN + w_fair * burden) * work[e, d])
-                    elif eq is None:   # their whole shift falls outside a late/early window
-                        obj.append(W_CHANGE * (COST_CANCEL * (1 - work[e, d]) + COST_MOVE * work[e, d]))
-                    else:              # keeping their shift (adjusted as asked) costs nothing
-                        obj.append(W_CHANGE * (COST_CANCEL * (1 - work[e, d]) + COST_MOVE * (work[e, d] - x[e, d, eq])))
-        obj.append(sum(self.hours.values()))  # tie-break: cheaper labour
-        obj.append(W_RELAX * (sum(self.ot.values()) + sum(self.short.values())))
-        if self.ot and w_fair:   # among equal overtime totals, give it to people who've carried less
-            obj.append(sum(10 * store.burden(e) * v for e, v in self.ot.items()))
-        m.Minimize(sum(obj))
-
-    def _en(self, ct, tag: Tag):
-        if not self.assume:
+    def add_rule(self, rule, tag):
+        if not self.name_rules:
             return
-        lit = self.lits.get(tag)
-        if lit is None:
-            lit = self.m.NewBoolVar(f"a_{tag.kind}_{len(self.lits)}")
-            self.lits[tag] = lit
-        ct.OnlyEnforceIf(lit)
+        if tag not in self.switches_by_rule:
+            self.switches_by_rule[tag] = self.model.NewBoolVar(f"rule_{len(self.switches_by_rule)}")
+        rule.OnlyEnforceIf(self.switches_by_rule[tag])
 
-    def roster(self, solver: cp_model.CpSolver) -> Roster:
-        out: Roster = {}
-        for e in self.store.employees:
-            out[e.id] = {}
-            for d in DAYS:
-                out[e.id][d] = next((c for c in self.codes[e.id, d] if solver.Value(self.x[e.id, d, c])), None)
-        return out
+    def list_possible_shifts(self):
+        windows = {}
+        for _, request in self.requests:
+            if isinstance(request, PARTIAL):
+                key = (request.employee, request.day)
+                start, end = request.window()
+                old_start, old_end = windows.get(key, (OPEN_HOUR, CLOSE_HOUR))
+                windows[key] = (max(start, old_start), min(end, old_end))
+
+        self.shifts = {}
+        self.same_shift = {}
+        for emp_id in self.people:
+            for day in DAYS:
+                current = self.base[emp_id].get(day)
+                shifts = list(SHIFTS)
+                if current and current not in shifts:
+                    shifts.append(current)
+                same = current
+                if (emp_id, day) in windows:
+                    shifts, same = self.trim_shifts(shifts, current, windows[emp_id, day])
+                self.shifts[emp_id, day] = shifts
+                self.same_shift[emp_id, day] = same
+
+    def trim_shifts(self, shifts, current, window):
+        result = list(shifts)
+        same = current
+        for shift in shifts:
+            start, end = shift_span(shift)
+            new_start, new_end = max(start, window[0]), min(end, window[1])
+            long_enough = new_end - new_start >= MIN_SHIFT_HOURS
+            if long_enough and (new_start, new_end) != (start, end):
+                trimmed = custom_code(new_start, new_end)
+                if trimmed not in result:
+                    result.append(trimmed)
+                if shift == current:
+                    same = trimmed
+        if current and same == current:
+            start, end = shift_span(current)
+            if start < window[0] or end > window[1]:
+                same = None
+        return result, same
+
+    def make_switches(self):
+        self.switch = {}
+        for emp_id in self.people:
+            for day in DAYS:
+                for shift in self.shifts[emp_id, day]:
+                    self.switch[emp_id, day, shift] = self.model.NewBoolVar(f"{emp_id}_{day}_{shift}")
+        self.works = {}
+        for emp_id in self.people:
+            for day in DAYS:
+                switches = [self.switch[emp_id, day, shift] for shift in self.shifts[emp_id, day]]
+                self.works[emp_id, day] = sum(switches)
+                self.model.AddAtMostOne(switches)
+
+    def hour_passed(self, day, hour):
+        return day == self.today and self.store.now_hour is not None and hour < self.store.now_hour
+
+    def keep_shift(self, emp_id, day):
+        for shift in self.shifts[emp_id, day]:
+            wanted = 1 if self.base[emp_id].get(day) == shift else 0
+            self.model.Add(self.switch[emp_id, day, shift] == wanted)
+
+    def lock_finished_shifts(self):
+        past_days = [day for day in DAYS if day not in self.open_days]
+        for day in past_days:
+            for emp_id in self.people:
+                self.keep_shift(emp_id, day)
+
+        asked_today = {request.employee for _, request in self.requests if asks_about_today(request, self.today)}
+        self.started = set()
+        for emp_id in self.people:
+            current = self.base[emp_id].get(self.today)
+            if emp_id in asked_today:
+                continue
+            if current and self.hour_passed(self.today, shift_span(current)[0]):
+                self.started.add(emp_id)
+                self.keep_shift(emp_id, self.today)
+                continue
+            for shift in self.shifts[emp_id, self.today]:
+                if self.hour_passed(self.today, shift_span(shift)[0]):
+                    self.model.Add(self.switch[emp_id, self.today, shift] == 0)
+
+        self.finished = {}
+        for emp_id in self.people:
+            days = past_days + ([self.today] if emp_id in self.started else [])
+            self.finished[emp_id] = [self.base[emp_id][day] for day in days if self.base[emp_id].get(day)]
+
+    def is_locked(self, emp_id, day):
+        return day == self.today and emp_id in self.started
+
+    def add_people_rules(self):
+        for employee in self.store.employees:
+            for day in employee.unavailable_days:
+                if day in self.open_days and not self.is_locked(employee.id, day):
+                    self.add_rule(self.model.Add(self.works[employee.id, day] == 0),
+                                  Tag("avail", emp=employee.id, day=day))
+
+        for i, request in self.requests:
+            if isinstance(request, Absence):
+                for day in request.days:
+                    for shift in self.shifts[request.employee, day]:
+                        if request.blocks(shift):
+                            self.add_rule(self.model.Add(self.switch[request.employee, day, shift] == 0),
+                                          Tag("absence", emp=request.employee, req=i))
+
+        for i, request in self.requests:
+            if isinstance(request, PARTIAL):
+                earliest, latest = request.window()
+                for shift in self.shifts[request.employee, request.day]:
+                    start, end = shift_span(shift)
+                    if start < earliest or end > latest:
+                        self.add_rule(self.model.Add(self.switch[request.employee, request.day, shift] == 0),
+                                      Tag("partial", emp=request.employee, day=request.day, req=i))
+
+        for i, request in self.requests:
+            if isinstance(request, AssignShift):
+                self.add_rule(self.model.Add(self.switch[request.employee, request.day, request.shift] == 1),
+                              Tag("assign", emp=request.employee, day=request.day, req=i))
+
+    def add_hour_limits(self, bend_hours):
+        self.hours = {}
+        for emp_id in self.people:
+            hours = sum(shift_hours(shift) * self.switch[emp_id, day, shift]
+                        for day in DAYS for shift in self.shifts[emp_id, day])
+            self.hours[emp_id] = hours
+            finished_hours = sum(shift_hours(shift) for shift in self.finished[emp_id])
+            limit = max(self.store.max_hours(emp_id), finished_hours)
+            if bend_hours:
+                already_approved = self.store.overtime_approved.get(emp_id, 0)
+                most = max(0, self.rules.max_overtime_hours - already_approved)
+                self.overtime[emp_id] = self.model.NewIntVar(0, most, f"overtime_{emp_id}")
+                self.model.Add(hours <= limit + self.overtime[emp_id])
+            else:
+                self.add_rule(self.model.Add(hours <= limit), Tag("hours", emp=emp_id))
+
+    def add_rest_rules(self):
+        min_rest = self.rules.min_rest_hours
+        if "Mon" in self.open_days:
+            for emp_id in self.people:
+                last_sunday = self.store.last_week_sunday.get(emp_id)
+                if not last_sunday or self.is_locked(emp_id, "Mon"):
+                    continue
+                for shift in self.shifts[emp_id, "Mon"]:
+                    if not rest_ok(last_sunday, shift, min_rest):
+                        self.add_rule(self.model.Add(self.switch[emp_id, "Mon", shift] == 0), Tag("rest", emp=emp_id))
+
+        for emp_id in self.people:
+            for day, next_day in zip(DAYS, DAYS[1:]):
+                if next_day not in self.open_days or self.is_locked(emp_id, next_day):
+                    continue
+                for first in self.shifts[emp_id, day]:
+                    for second in self.shifts[emp_id, next_day]:
+                        if not rest_ok(first, second, min_rest):
+                            not_first = self.switch[emp_id, day, first].Not()
+                            not_second = self.switch[emp_id, next_day, second].Not()
+                            self.add_rule(self.model.AddBoolOr([not_first, not_second]), Tag("rest", emp=emp_id))
+
+        for emp_id in self.people:
+            next_monday = self.store.next_monday.get(emp_id)
+            if not next_monday or self.is_locked(emp_id, "Sun"):
+                continue
+            for shift in self.shifts[emp_id, "Sun"]:
+                if not rest_ok(shift, next_monday, min_rest):
+                    self.add_rule(self.model.Add(self.switch[emp_id, "Sun", shift] == 0), Tag("rest", emp=emp_id))
+
+    def add_days_off(self):
+        for emp_id in self.people:
+            most_days = max(7 - self.rules.min_days_off, len(self.finished[emp_id]))
+            days_worked = sum(self.works[emp_id, day] for day in DAYS)
+            self.add_rule(self.model.Add(days_worked <= most_days), Tag("dayoff", emp=emp_id))
+
+    def on_duty(self, day, hour, people=None):
+        return sum(self.switch[emp_id, day, shift]
+                   for emp_id in self.people if people is None or emp_id in people
+                   for shift in self.shifts[emp_id, day] if shift_covers(shift, hour))
+
+    def add_shop_rules(self):
+        cashiers = {employee.id for employee in self.store.employees if employee.pos}
+        keyholders = {employee.id for employee in self.store.employees if employee.keyholder}
+        for day in self.open_days:
+            if self.rules.pos_every_open_hour:
+                for hour in HOURS:
+                    if not self.hour_passed(day, hour):
+                        self.add_rule(self.model.Add(self.on_duty(day, hour, cashiers) >= 1),
+                                      Tag("pos", day=day, hour=hour))
+            if self.rules.keyholder_open_close:
+                if not self.hour_passed(day, OPEN_HOUR):
+                    self.add_rule(self.model.Add(self.on_duty(day, OPEN_HOUR, keyholders) >= 1),
+                                  Tag("key_open", day=day))
+                self.add_rule(self.model.Add(self.on_duty(day, CLOSE_HOUR - 1, keyholders) >= 1),
+                              Tag("key_close", day=day))
+
+    def add_staff_needed(self, bend_cover):
+        need = required_headcount(self.store, [request for _, request in self.requests])
+        for day in self.open_days:
+            for hour in HOURS:
+                if self.hour_passed(day, hour):
+                    continue
+                needed = need[day, hour]
+                on_duty = self.on_duty(day, hour)
+                if bend_cover:
+                    self.short[day, hour] = self.model.NewIntVar(0, needed, f"short_{day}_{hour}")
+                    self.model.Add(on_duty + self.short[day, hour] >= needed)
+                    continue
+                forecast = self.store.demand[day][hour - OPEN_HOUR]
+                normal = min(forecast, needed)
+                self.add_rule(self.model.Add(on_duty >= normal), Tag("cover", day=day, hour=hour))
+                approved_short = self.store.shortfall_approved.get(f"{day}-{hour}", 0)
+                for i, request in self.requests:
+                    if not isinstance(request, StaffingChange) or request.day != day:
+                        continue
+                    if request.start_hour <= hour < request.end_hour:
+                        target = max(0, request.target(forecast) - approved_short)
+                        if target > normal:
+                            self.add_rule(self.model.Add(on_duty >= target), Tag("staffing", day=day, req=i))
+
+    def add_cost(self, minimize_changes):
+        cost = []
+        past_cover_cost = COST_PER_PAST_COVER.get(self.store.fairness, 0)
+        if minimize_changes:
+            for emp_id in self.people:
+                call_in_cost = COST_CALL_IN + past_cover_cost * self.store.burden(emp_id)
+                for day in DAYS:
+                    works = self.works[emp_id, day]
+                    same = self.same_shift[emp_id, day]
+                    if self.base[emp_id].get(day) is None:
+                        cost.append(call_in_cost * works)
+                        continue
+                    keeps_shift = self.switch[emp_id, day, same] if same else 0
+                    cost.append(COST_CANCEL * (1 - works) + COST_MOVE * (works - keeps_shift))
+        cost.append(sum(self.hours.values()))
+        cost.append(COST_BEND_RULE * (sum(self.overtime.values()) + sum(self.short.values())))
+        if self.overtime and past_cover_cost:
+            cost.append(sum(10 * self.store.burden(emp_id) * hours for emp_id, hours in self.overtime.items()))
+        self.model.Minimize(sum(cost))
+
+    def read_roster(self, solver):
+        roster = {}
+        for emp_id in self.people:
+            roster[emp_id] = {}
+            for day in DAYS:
+                roster[emp_id][day] = None
+                for shift in self.shifts[emp_id, day]:
+                    if solver.Value(self.switch[emp_id, day, shift]):
+                        roster[emp_id][day] = shift
+        return roster
 
 
-def _solver(time_limit: float, workers: int = 8) -> cp_model.CpSolver:
-    if os.getenv("SHIFTFIX_DETERMINISTIC"):   # experiments: single worker = same answer every run
+def make_solver(time_limit, workers=8):
+    if os.getenv("SHIFTFIX_DETERMINISTIC"):
         workers, time_limit = 1, max(time_limit, 30.0)
-    s = cp_model.CpSolver()
-    s.parameters.max_time_in_seconds = time_limit
-    s.parameters.num_workers = workers
-    s.parameters.random_seed = 7
-    return s
+    solver = cp_model.CpSolver()
+    solver.parameters.max_time_in_seconds = time_limit
+    solver.parameters.num_workers = workers
+    solver.parameters.random_seed = 7
+    return solver
 
 
-def _optimize(store, requests, base, *, time_limit=10.0, workers=8, **kw):
-    mdl = _Model(store, requests, base, assume=False, **kw)
-    solver = _solver(time_limit, workers)
-    st = solver.Solve(mdl.m)
-    if st not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-        return None, st, solver
-    return mdl, st, solver
+def solve(store, requests, base, time_limit=10.0, workers=8, **settings):
+    model = RosterModel(store, requests, base, name_rules=False, **settings)
+    solver = make_solver(time_limit, workers)
+    status = solver.Solve(model.model)
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+        return None, status, solver
+    return model, status, solver
 
 
-def generate_roster(store: Store, time_limit: float = 60.0) -> Roster:
-    """Build a baseline roster from scratch (used only to create the demo store).
-    Single worker + fixed seed -> deterministic output."""
-    mdl, st, solver = _optimize(store, [], None, time_limit=time_limit, workers=1)
-    if mdl is None:
-        raise RuntimeError(f"baseline infeasible: {solver.StatusName(st)}")
-    return mdl.roster(solver)
-
-
-def find_conflict(store: Store, requests: list, base: Roster, time_limit: float = 6.0,
-                  minimize_changes: bool = True) -> list[Tag]:
-    """Minimal set of constraint groups that cannot all hold together."""
-    mdl = _Model(store, requests, base, assume=True, minimize_changes=minimize_changes)
-    mdl.m.ClearObjective()  # pure feasibility: much faster, and the core doesn't depend on cost
-    tags = list(mdl.lits)
-    idx = {mdl.lits[t].Index(): t for t in tags}
+def find_conflict(store, requests, base, time_limit=6.0, minimize_changes=True):
+    model = RosterModel(store, requests, base, name_rules=True, minimize_changes=minimize_changes)
+    model.model.ClearObjective()
+    switches = model.switches_by_rule
+    tag_of = {switch.Index(): tag for tag, switch in switches.items()}
     deadline = time.time() + time_limit
 
-    def infeasible(subset: list[Tag], workers: int = 1) -> Optional[list[Tag]]:
-        mdl.m.ClearAssumptions()
-        mdl.m.AddAssumptions([mdl.lits[t] for t in subset])
-        s = _solver(max(0.5, min(5.0, deadline - time.time())), workers=workers)
-        st = s.Solve(mdl.m)
-        if st != cp_model.INFEASIBLE:
+    def clashing(tags, workers=1):
+        model.model.ClearAssumptions()
+        model.model.AddAssumptions([switches[tag] for tag in tags])
+        solver = make_solver(max(0.5, min(5.0, deadline - time.time())), workers)
+        if solver.Solve(model.model) != cp_model.INFEASIBLE:
             return None
-        core = [idx[i] for i in s.SufficientAssumptionsForInfeasibility() if i in idx]
-        return core or subset
+        found = [tag_of[i] for i in solver.SufficientAssumptionsForInfeasibility() if i in tag_of]
+        return found or tags
 
-    core = infeasible(tags, workers=8)
+    core = clashing(list(switches), workers=8)
     if core is None:
         return []
-    # Chunked deletion (QuickXplain-style) -> minimal unsatisfiable subset.
-    # Background facts (forecast cover, POS) are tried first so the final core keeps the
-    # levers a manager can actually pull (hours, their own requests).
-    core.sort(key=lambda t: (t.kind not in ("cover", "pos"), t.relaxable))
-    chunk = max(1, len(core) // 2)
-    while chunk >= 1 and time.time() < deadline:
+
+    core.sort(key=lambda tag: (tag.kind not in ("cover", "pos"), tag.kind in CAN_BEND))
+    size = max(1, len(core) // 2)
+    while size >= 1 and time.time() < deadline:
         i = 0
         while i < len(core) and time.time() < deadline:
-            trial = core[:i] + core[i + chunk:]
-            smaller = infeasible(trial) if trial else None
-            if smaller is not None:
-                keep = set(smaller)
-                core = [t for t in trial if t in keep]
+            without = core[:i] + core[i + size:]
+            smaller = clashing(without) if without else None
+            if smaller is None:
+                i += size
             else:
-                i += chunk
-        chunk //= 2
+                core = [tag for tag in without if tag in smaller]
+        size //= 2
     return core
 
 
-def compute_options(store: Store, requests: list, base: Roster, core: list[Tag],
-                    time_limit: float = 6.0, minimize_changes: bool = True) -> list[Option]:
-    """Elastic solves: let ONE family of soft things give way and minimise how much.
-
-    Options do not depend on the core (the core may be unprovable in the time box);
-    labour rules stay hard in every option.
-    """
-    from concurrent.futures import ThreadPoolExecutor
-
-    jobs: list[tuple[str, dict, list[int]]] = [
-        ("overtime", {"relax_hours": True}, []),
-        ("shortfall", {"relax_cover": True}, []),
-    ]
-    for i, r in enumerate(requests):
-        if isinstance(r, AssignShift):
-            jobs.append(("drop_request", {"drop": frozenset({i})}, [i]))
-
-    def run(job):
-        kind, kw, dropped = job
-        mdl, st, s = _optimize(store, requests, base, time_limit=time_limit, workers=3,
-                               minimize_changes=minimize_changes, **kw)
-        if mdl is None:
+def compute_options(store, requests, base, time_limit=6.0, minimize_changes=True):
+    def try_option(kind, settings, dropped):
+        model, status, solver = solve(store, requests, base, time_limit, workers=3,
+                                      minimize_changes=minimize_changes, **settings)
+        if model is None:
             return None
-        roster = mdl.roster(s)
-        ot = {e: s.Value(v) for e, v in mdl.ot.items() if s.Value(v) > 0}
-        sh = {f"{d}-{h}": s.Value(v) for (d, h), v in mdl.short.items() if s.Value(v) > 0}
-        return Option(kind=kind, approvals=Approvals(overtime=ot, shortfall=sh), roster=roster,
-                      changes=diff(base, roster), dropped=list(dropped),
-                      overtime_hours=sum(ot.values()), short_person_hours=sum(sh.values()),
-                      proven_minimal=(st == cp_model.OPTIMAL))
+        roster = model.read_roster(solver)
+        overtime = {emp_id: solver.Value(hours) for emp_id, hours in model.overtime.items() if solver.Value(hours) > 0}
+        short = {f"{day}-{hour}": solver.Value(people) for (day, hour), people in model.short.items()
+                 if solver.Value(people) > 0}
+        return Option(kind=kind, approvals=Approvals(overtime=overtime, shortfall=short), roster=roster,
+                      changes=diff(base, roster), dropped=dropped, overtime_hours=sum(overtime.values()),
+                      short_person_hours=sum(short.values()), proven_minimal=status == cp_model.OPTIMAL)
 
-    with ThreadPoolExecutor(max_workers=len(jobs)) as ex:
-        opts = [o for o in ex.map(run, jobs) if o is not None]
-    opts.sort(key=lambda o: (o.short_person_hours + o.overtime_hours, len(o.changes)))  # least disruptive first
-    if not opts:
-        o = run(("combined", {"relax_hours": True, "relax_cover": True}, []))
-        if o:
-            opts.append(o)
-    return opts
+    ideas = [("overtime", {"bend_hours": True}, []), ("shortfall", {"bend_cover": True}, [])]
+    for i, request in enumerate(requests):
+        if isinstance(request, AssignShift):
+            ideas.append(("drop_request", {"skip": (i,)}, [i]))
+
+    with ThreadPoolExecutor(max_workers=len(ideas)) as pool:
+        options = list(pool.map(lambda idea: try_option(*idea), ideas))
+    options = [option for option in options if option]
+    options.sort(key=lambda option: (option.short_person_hours + option.overtime_hours, len(option.changes)))
+    if not options:
+        both = try_option("combined", {"bend_hours": True, "bend_cover": True}, [])
+        options = [both] if both else []
+    return options
 
 
-def repair(store: Store, requests: list, base: Optional[Roster] = None, minimize_changes: bool = True,
-           explain: bool = True) -> RepairResult:
-    """minimize_changes=False rebuilds the rest of the week from scratch (past days stay locked)."""
+def repair(store, requests, base=None, minimize_changes=True, explain=True):
     base = base or store.roster
     trace = []
-    t0 = time.time()
-    mdl, st, solver = _optimize(store, requests, base, minimize_changes=minimize_changes)
-    trace.append({"step": "solve", "short": solver.StatusName(st).lower(),
-                  "detail": f"CP-SAT minimum-change repair: {solver.StatusName(st)}",
-                  "ms": int((time.time() - t0) * 1000),
-                  "vars": len(mdl.x) if mdl else None})
-    if mdl is not None:
-        roster = mdl.roster(solver)
-        return RepairResult(status="ok", roster=roster, changes=diff(base, roster), trace=trace)
-    if st != cp_model.INFEASIBLE:
-        return RepairResult(status="error", error=f"solver returned {solver.StatusName(st)}", trace=trace)
 
-    t1 = time.time()
+    def log(step, short, detail, start):
+        trace.append({"step": step, "short": short, "detail": detail, "ms": int((time.time() - start) * 1000)})
+
+    start = time.time()
+    model, status, solver = solve(store, requests, base, minimize_changes=minimize_changes)
+    status_name = solver.StatusName(status)
+    log("solve", status_name.lower(), f"CP-SAT minimum-change repair: {status_name}", start)
+    if model is not None:
+        roster = model.read_roster(solver)
+        return RepairResult(status="ok", roster=roster, changes=diff(base, roster), trace=trace,
+                            proven=status == cp_model.OPTIMAL)
+    if status != cp_model.INFEASIBLE:
+        return RepairResult(status="error", error=f"solver returned {status_name}", trace=trace)
+
+    start = time.time()
     core = find_conflict(store, requests, base, minimize_changes=minimize_changes) if explain else []
-    trace.append({"step": "conflict", "short": f"{len(core)} rules" if core else "hours squeeze",
-                  "detail": f"Minimal conflicting set: {len(core)} constraint groups",
-                  "ms": int((time.time() - t1) * 1000)})
-    t2 = time.time()
-    opts = compute_options(store, requests, base, core, minimize_changes=minimize_changes)
-    trace.append({"step": "options", "short": f"{len(opts)} options",
-                  "detail": f"{len(opts)} legal way(s) out computed",
-                  "ms": int((time.time() - t2) * 1000)})
-    return RepairResult(status="infeasible", core=core, options=opts, trace=trace)
+    log("conflict", f"{len(core)} rules" if core else "hours squeeze",
+        f"Minimal conflicting set: {len(core)} constraint groups", start)
+
+    start = time.time()
+    options = compute_options(store, requests, base, minimize_changes=minimize_changes)
+    log("options", f"{len(options)} options", f"{len(options)} legal way(s) out computed", start)
+    return RepairResult(status="infeasible", core=core, options=options, trace=trace)

@@ -3,6 +3,7 @@
   "city": "Mumbai",
   "simulated": true,
   "today": "Wed",
+  "now_hour": null,
   "employees": [
     {
       "id": "E01",
@@ -378,5 +379,7 @@
     "E09": 1
   },
   "covers_this_week": {},
-  "fairness": "spread_load"
+  "fairness": "spread_load",
+  "shortfall_approved": {},
+  "next_monday": {}
 }

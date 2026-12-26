@@ -1,0 +1,507 @@
+{
+  "name": "Store B (SIMULATED)",
+  "city": "Pune",
+  "simulated": true,
+  "today": "Wed",
+  "now_hour": null,
+  "employees": [
+    {
+      "id": "E01",
+      "name": "Kavya Rao",
+      "contract": "FT",
+      "pos": true,
+      "keyholder": true,
+      "unavailable_days": []
+    },
+    {
+      "id": "E02",
+      "name": "Imran Khan",
+      "contract": "FT",
+      "pos": true,
+      "keyholder": true,
+      "unavailable_days": []
+    },
+    {
+      "id": "E03",
+      "name": "Deepak Joshi",
+      "contract": "FT",
+      "pos": false,
+      "keyholder": true,
+      "unavailable_days": []
+    },
+    {
+      "id": "E04",
+      "name": "Meera Pillai",
+      "contract": "FT",
+      "pos": true,
+      "keyholder": false,
+      "unavailable_days": []
+    },
+    {
+      "id": "E05",
+      "name": "Suresh Yadav",
+      "contract": "FT",
+      "pos": false,
+      "keyholder": false,
+      "unavailable_days": []
+    },
+    {
+      "id": "E06",
+      "name": "Anjali Desai",
+      "contract": "FT",
+      "pos": true,
+      "keyholder": true,
+      "unavailable_days": []
+    },
+    {
+      "id": "E07",
+      "name": "Faizan Ali",
+      "contract": "FT",
+      "pos": false,
+      "keyholder": false,
+      "unavailable_days": []
+    },
+    {
+      "id": "E08",
+      "name": "Ritu Saini",
+      "contract": "FT",
+      "pos": true,
+      "keyholder": false,
+      "unavailable_days": []
+    },
+    {
+      "id": "E09",
+      "name": "Harish Gowda",
+      "contract": "FT",
+      "pos": false,
+      "keyholder": true,
+      "unavailable_days": []
+    },
+    {
+      "id": "E10",
+      "name": "Tanvi Kulkarni",
+      "contract": "FT",
+      "pos": true,
+      "keyholder": false,
+      "unavailable_days": []
+    },
+    {
+      "id": "E11",
+      "name": "Joseph Dsouza",
+      "contract": "FT",
+      "pos": false,
+      "keyholder": false,
+      "unavailable_days": [
+        "Sun"
+      ]
+    },
+    {
+      "id": "E12",
+      "name": "Lata Bose",
+      "contract": "FT",
+      "pos": true,
+      "keyholder": false,
+      "unavailable_days": []
+    },
+    {
+      "id": "E13",
+      "name": "Gaurav Jain",
+      "contract": "PT",
+      "pos": false,
+      "keyholder": false,
+      "unavailable_days": [
+        "Mon",
+        "Wed"
+      ]
+    },
+    {
+      "id": "E14",
+      "name": "Nikita Shah",
+      "contract": "PT",
+      "pos": true,
+      "keyholder": false,
+      "unavailable_days": [
+        "Fri"
+      ]
+    },
+    {
+      "id": "E15",
+      "name": "Omkar Patil",
+      "contract": "PT",
+      "pos": false,
+      "keyholder": false,
+      "unavailable_days": []
+    },
+    {
+      "id": "E16",
+      "name": "Simran Kaur",
+      "contract": "PT",
+      "pos": true,
+      "keyholder": false,
+      "unavailable_days": [
+        "Tue"
+      ]
+    },
+    {
+      "id": "E17",
+      "name": "Yusuf Sheikh",
+      "contract": "PT",
+      "pos": false,
+      "keyholder": false,
+      "unavailable_days": []
+    },
+    {
+      "id": "E18",
+      "name": "Divya Menon",
+      "contract": "PT",
+      "pos": true,
+      "keyholder": false,
+      "unavailable_days": []
+    },
+    {
+      "id": "E19",
+      "name": "Balaji Reddy",
+      "contract": "PT",
+      "pos": false,
+      "keyholder": false,
+      "unavailable_days": [
+        "Sat"
+      ]
+    },
+    {
+      "id": "E20",
+      "name": "Usha Nair",
+      "contract": "PT",
+      "pos": false,
+      "keyholder": false,
+      "unavailable_days": [
+        "Mon"
+      ]
+    }
+  ],
+  "rules": {
+    "max_weekly_hours": {
+      "FT": 40,
+      "PT": 24
+    },
+    "max_overtime_hours": 8,
+    "min_rest_hours": 11,
+    "min_days_off": 1,
+    "pos_every_open_hour": true,
+    "keyholder_open_close": true
+  },
+  "demand": {
+    "Mon": [
+      3,
+      3,
+      3,
+      4,
+      5,
+      5,
+      4,
+      3,
+      3,
+      4,
+      5,
+      5,
+      4,
+      3,
+      3
+    ],
+    "Tue": [
+      3,
+      3,
+      3,
+      4,
+      5,
+      5,
+      4,
+      3,
+      3,
+      4,
+      5,
+      5,
+      4,
+      3,
+      3
+    ],
+    "Wed": [
+      3,
+      3,
+      3,
+      4,
+      5,
+      5,
+      4,
+      3,
+      3,
+      4,
+      5,
+      5,
+      4,
+      3,
+      3
+    ],
+    "Thu": [
+      3,
+      3,
+      3,
+      4,
+      5,
+      5,
+      4,
+      3,
+      3,
+      4,
+      5,
+      5,
+      4,
+      3,
+      3
+    ],
+    "Fri": [
+      3,
+      3,
+      3,
+      4,
+      5,
+      5,
+      4,
+      3,
+      3,
+      4,
+      5,
+      5,
+      4,
+      3,
+      3
+    ],
+    "Sat": [
+      3,
+      4,
+      4,
+      5,
+      5,
+      5,
+      5,
+      4,
+      4,
+      5,
+      6,
+      6,
+      6,
+      4,
+      3
+    ],
+    "Sun": [
+      3,
+      4,
+      4,
+      5,
+      5,
+      5,
+      5,
+      4,
+      4,
+      5,
+      6,
+      6,
+      6,
+      4,
+      3
+    ]
+  },
+  "roster": {
+    "E01": {
+      "Mon": "P",
+      "Tue": "P",
+      "Wed": "M",
+      "Thu": "D",
+      "Fri": null,
+      "Sat": "M",
+      "Sun": "M"
+    },
+    "E02": {
+      "Mon": "M",
+      "Tue": "M",
+      "Wed": "M",
+      "Thu": null,
+      "Fri": "M",
+      "Sat": null,
+      "Sun": null
+    },
+    "E03": {
+      "Mon": "E",
+      "Tue": "E",
+      "Wed": null,
+      "Thu": "M",
+      "Fri": "M",
+      "Sat": null,
+      "Sun": null
+    },
+    "E04": {
+      "Mon": null,
+      "Tue": null,
+      "Wed": null,
+      "Thu": null,
+      "Fri": null,
+      "Sat": null,
+      "Sun": null
+    },
+    "E05": {
+      "Mon": null,
+      "Tue": null,
+      "Wed": "M",
+      "Thu": "E",
+      "Fri": null,
+      "Sat": "E",
+      "Sun": "E"
+    },
+    "E06": {
+      "Mon": null,
+      "Tue": "D",
+      "Wed": null,
+      "Thu": "E",
+      "Fri": "E",
+      "Sat": "E",
+      "Sun": "E"
+    },
+    "E07": {
+      "Mon": "E",
+      "Tue": null,
+      "Wed": "E",
+      "Thu": "D",
+      "Fri": null,
+      "Sat": "M",
+      "Sun": "M"
+    },
+    "E08": {
+      "Mon": "M",
+      "Tue": "M",
+      "Wed": null,
+      "Thu": "M",
+      "Fri": "D",
+      "Sat": "M",
+      "Sun": null
+    },
+    "E09": {
+      "Mon": "P",
+      "Tue": "M",
+      "Wed": "E",
+      "Thu": null,
+      "Fri": null,
+      "Sat": "D",
+      "Sun": "E"
+    },
+    "E10": {
+      "Mon": null,
+      "Tue": "E",
+      "Wed": "D",
+      "Thu": "E",
+      "Fri": null,
+      "Sat": "E",
+      "Sun": "E"
+    },
+    "E11": {
+      "Mon": "M",
+      "Tue": "E",
+      "Wed": null,
+      "Thu": "M",
+      "Fri": "E",
+      "Sat": "E",
+      "Sun": null
+    },
+    "E12": {
+      "Mon": null,
+      "Tue": "M",
+      "Wed": "E",
+      "Thu": "P",
+      "Fri": "D",
+      "Sat": "M",
+      "Sun": null
+    },
+    "E13": {
+      "Mon": null,
+      "Tue": null,
+      "Wed": null,
+      "Thu": null,
+      "Fri": null,
+      "Sat": null,
+      "Sun": null
+    },
+    "E14": {
+      "Mon": null,
+      "Tue": null,
+      "Wed": "P",
+      "Thu": null,
+      "Fri": null,
+      "Sat": null,
+      "Sun": "P"
+    },
+    "E15": {
+      "Mon": "M",
+      "Tue": null,
+      "Wed": null,
+      "Thu": null,
+      "Fri": null,
+      "Sat": "P",
+      "Sun": null
+    },
+    "E16": {
+      "Mon": null,
+      "Tue": null,
+      "Wed": null,
+      "Thu": null,
+      "Fri": null,
+      "Sat": "P",
+      "Sun": "P"
+    },
+    "E17": {
+      "Mon": null,
+      "Tue": null,
+      "Wed": "D",
+      "Thu": "P",
+      "Fri": "P",
+      "Sat": null,
+      "Sun": "M"
+    },
+    "E18": {
+      "Mon": "E",
+      "Tue": null,
+      "Wed": "P",
+      "Thu": null,
+      "Fri": "P",
+      "Sat": null,
+      "Sun": null
+    },
+    "E19": {
+      "Mon": "M",
+      "Tue": null,
+      "Wed": null,
+      "Thu": null,
+      "Fri": "M",
+      "Sat": null,
+      "Sun": "M"
+    },
+    "E20": {
+      "Mon": null,
+      "Tue": "P",
+      "Wed": null,
+      "Thu": null,
+      "Fri": "E",
+      "Sat": null,
+      "Sun": "D"
+    }
+  },
+  "overtime_approved": {},
+  "last_week_sunday": {},
+  "cover_history": {
+    "E15": 3,
+    "E17": 2,
+    "E18": 1
+  },
+  "covers_this_week": {},
+  "fairness": "spread_load",
+  "shortfall_approved": {},
+  "next_monday": {}
+}

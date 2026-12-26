@@ -1,7 +1,7 @@
 __pycache__/
-*.pyc
+.pytest_cache/
+.venv/
 .env
 .streamlit/secrets.toml
-.pytest_cache/
-evals/results.json
-.venv/
+*.db
+evals/results_*.json

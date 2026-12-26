@@ -1,163 +1,209 @@
-"""Thin OpenAI-compatible chat client (Groq or OpenRouter) + robust JSON extraction.
-
-Config via env (.env or Streamlit secrets):
-  GROQ_API_KEY          -> uses Groq's free tier (https://api.groq.com/openai/v1)
-  OPENROUTER_API_KEY    -> uses OpenRouter
-  LLM_PROVIDER          -> force "groq" or "openrouter" if both keys are set
-  LLM_MODEL             -> model id (default openai/gpt-oss-120b, available on both)
-  LLM_REASONING_EFFORT  -> low | medium | high for reasoning models (default: low on Groq)
-  LLM_BASE_URL + LLM_API_KEY -> any other OpenAI-compatible endpoint
-"""
-from __future__ import annotations
-
+import hashlib
 import json
 import os
 import re
-import sys
 import time
-from typing import Optional, Protocol
+
+from openai import OpenAI
 
 PROVIDERS = {
     "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY"),
     "openrouter": ("https://openrouter.ai/api/v1", "OPENROUTER_API_KEY"),
 }
+ANSWERS = {}
+DEFAULT_MODEL = "openai/gpt-oss-120b"
 RETRY_STATUSES = {429, 500, 502, 503, 504}
 
 
-class ChatClient(Protocol):
-    model: str
+def available_providers():
+    found = []
+    custom_url, custom_key = os.getenv("LLM_BASE_URL"), os.getenv("LLM_API_KEY")
+    if custom_url and custom_key:
+        found.append(("custom", custom_url, custom_key))
+    for name, (url, key_name) in PROVIDERS.items():
+        if os.getenv(key_name):
+            found.append((name, url, os.getenv(key_name)))
 
-    def chat(self, messages: list[dict], json_mode: bool = True) -> str: ...
-
-
-def resolve_provider() -> tuple[str, Optional[str], Optional[str]]:
-    """Returns (provider_name, base_url, api_key) from the environment."""
-    name = (os.getenv("LLM_PROVIDER") or "").strip().lower()
-    if not name:
-        if os.getenv("LLM_BASE_URL") and os.getenv("LLM_API_KEY"):
-            name = "custom"
-        elif os.getenv("GROQ_API_KEY"):
-            name = "groq"
-        elif os.getenv("OPENROUTER_API_KEY"):
-            name = "openrouter"
-        else:
-            name = "openrouter"
-    base, key_env = PROVIDERS.get(name, (None, None))
-    base = os.getenv("LLM_BASE_URL") or base
-    key = os.getenv("LLM_API_KEY") or (os.getenv(key_env) if key_env else None)
-    return name, base, key
+    wanted = (os.getenv("LLM_PROVIDER") or "").strip().lower()
+    found.sort(key=lambda provider: provider[0] != wanted)
+    return found
 
 
-def has_llm_key() -> bool:
-    return bool(resolve_provider()[2])
+def resolve_provider():
+    providers = available_providers()
+    return providers[0] if providers else ("openrouter", None, None)
+
+
+def has_llm_key():
+    return bool(available_providers())
 
 
 class LLMClient:
-    def __init__(self, model: Optional[str] = None, max_retries: int = 6, verbose: bool = True):
-        from openai import OpenAI
-
-        self.provider, base, key = resolve_provider()
-        if not key or not base:
+    def __init__(self, model=None, max_retries=6, provider=None):
+        self.provider, url, key = provider or resolve_provider()
+        if not key:
             raise RuntimeError("No LLM API key: set GROQ_API_KEY (free) or OPENROUTER_API_KEY in .env.")
-        self.model = model or os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
+        self.model = model or os.getenv("LLM_MODEL", DEFAULT_MODEL)
         self.effort = os.getenv("LLM_REASONING_EFFORT") or ("low" if self.provider == "groq" else None)
-        self.max_retries, self.verbose = max_retries, verbose
-        # We do our own backoff (longer waits, honours Retry-After), so the SDK shouldn't retry too.
-        self._client = OpenAI(base_url=base, api_key=key, timeout=90, max_retries=0)
-        self._json_ok = True
-        self._effort_ok = self.effort is not None
+        self.max_retries = max_retries
+        self._client = OpenAI(base_url=url, api_key=key, timeout=60, max_retries=0)
+        self.formats = ["strict", "json", "plain"]
+        self.waited = 0.0
+        self.tokens_in = 0
+        self.tokens_out = 0
 
-    def _extra(self) -> Optional[dict]:
-        if not (self._effort_ok and self.effort):
-            return None
-        if self.provider == "openrouter":
-            return {"reasoning": {"effort": self.effort}}
-        return {"reasoning_effort": self.effort}
-
-    def _create(self, kw: dict):
+    def send(self, settings):
         delay = 5.0
         for attempt in range(self.max_retries + 1):
             try:
-                return self._client.chat.completions.create(**kw)
-            except Exception as e:
-                status = getattr(e, "status_code", None)
+                reply = self._client.chat.completions.create(**settings)
+                usage = getattr(reply, "usage", None)
+                if usage:
+                    self.tokens_in += usage.prompt_tokens or 0
+                    self.tokens_out += usage.completion_tokens or 0
+                return reply
+            except Exception as error:
+                status = getattr(error, "status_code", None)
                 if status not in RETRY_STATUSES or attempt == self.max_retries:
                     raise
-                wait = delay
-                headers = getattr(getattr(e, "response", None), "headers", None) or {}
-                try:
-                    wait = float(headers.get("retry-after", delay))
-                except (TypeError, ValueError):
-                    pass
-                wait = max(1.0, min(wait, 60.0))
-                if self.verbose:
-                    print(f"  [{self.provider}] {status}: waiting {wait:.0f}s before retry "
-                          f"{attempt + 1}/{self.max_retries}", file=sys.stderr)
+                wait = retry_after(error, delay)
+                self.waited += wait
                 time.sleep(wait)
                 delay = min(delay * 2, 60.0)
 
-    def chat(self, messages: list[dict], json_mode: bool = True) -> str:
-        kw = {"model": self.model, "messages": messages, "temperature": 0}
-        if json_mode and self._json_ok:
-            kw["response_format"] = {"type": "json_object"}
-        extra = self._extra()
-        if extra:
-            kw["extra_body"] = extra
-        try:
-            resp = self._create(kw)
-        except Exception as e:
-            # Some providers reject optional params: drop them once and retry.
-            if getattr(e, "status_code", None) == 400 and ("response_format" in kw or "extra_body" in kw):
-                if "extra_body" in kw and "reason" in str(e).lower():
-                    self._effort_ok = False
-                    kw.pop("extra_body")
+    def effort_setting(self):
+        if not self.effort:
+            return {}
+        if self.provider == "openrouter":
+            return {"extra_body": {"reasoning": {"effort": self.effort}}}
+        return {"extra_body": {"reasoning_effort": self.effort}}
+
+    def chat(self, messages, schema=None):
+        while True:
+            settings = {"model": self.model, "messages": messages, "temperature": 0}
+            settings.update(self.effort_setting())
+            style = self.formats[0]
+            if style == "strict" and schema is None:
+                style = "json"
+            if style == "strict":
+                settings["response_format"] = {"type": "json_schema", "json_schema": {
+                    "name": "requests", "strict": True, "schema": schema}}
+            elif style == "json":
+                settings["response_format"] = {"type": "json_object"}
+
+            try:
+                reply = self.send(settings)
+                return reply.choices[0].message.content or ""
+            except Exception as error:
+                if getattr(error, "status_code", None) != 400:
+                    raise
+                if self.effort and "reason" in str(error).lower():
+                    self.effort = None
+                elif style != "plain":
+                    self.formats = self.formats[self.formats.index(style) + 1:]
                 else:
-                    self._json_ok = False
-                    kw.pop("response_format", None)
-                resp = self._create(kw)
+                    raise
+
+    def chat_tools(self, messages, tools):
+        settings = {"model": self.model, "messages": messages, "tools": tools, "temperature": 0}
+        settings.update(self.effort_setting())
+        return self.send(settings).choices[0].message
+
+
+class SafeClient:
+    def __init__(self, model=None, max_retries=2):
+        self.clients = [LLMClient(model, max_retries, provider) for provider in available_providers()]
+        if not self.clients:
+            raise RuntimeError("No LLM API key: set GROQ_API_KEY (free) or OPENROUTER_API_KEY in .env.")
+        self.model = self.clients[0].model
+        self.provider = self.clients[0].provider
+
+    def try_each(self, action):
+        last_error = None
+        for client in self.clients:
+            try:
+                answer = action(client)
+                self.provider = client.provider
+                return answer
+            except Exception as error:
+                last_error = error
+        raise last_error
+
+    def chat(self, messages, schema=None):
+        text = json.dumps([self.model, messages], sort_keys=True)
+        key = hashlib.sha256(text.encode()).hexdigest()
+        if key not in ANSWERS:
+            answer = self.try_each(lambda client: client.chat(messages, schema))
+            if len(ANSWERS) >= 500:
+                ANSWERS.clear()
+            ANSWERS[key] = answer
+        return ANSWERS[key]
+
+    def chat_tools(self, messages, tools):
+        return self.try_each(lambda client: client.chat_tools(messages, tools))
+
+
+def retry_after(error, default):
+    headers = getattr(getattr(error, "response", None), "headers", None) or {}
+    try:
+        wait = float(headers.get("retry-after", default))
+    except (TypeError, ValueError):
+        wait = default
+    return max(1.0, min(wait, 60.0))
+
+
+def strict_schema(model):
+    def clean(node):
+        if isinstance(node, list):
+            return [clean(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+        out = {}
+        for key, value in node.items():
+            if key in ("default", "discriminator", "title"):
+                continue
+            if key == "oneOf":
+                out["anyOf"] = clean(value)
+            elif key == "const":
+                out["enum"] = [value]
+            elif key in ("properties", "$defs"):
+                out[key] = {name: clean(item) for name, item in value.items()}
             else:
-                raise
-        return resp.choices[0].message.content or ""
+                out[key] = clean(value)
+        if "properties" in out:
+            out["required"] = list(out["properties"])
+            out["additionalProperties"] = False
+        return out
+    return clean(model.model_json_schema())
 
 
-OpenRouterClient = LLMClient  # backwards-compatible name
+def friendly_error(error):
+    status = getattr(error, "status_code", None)
+    messages = {
+        401: "The API key was rejected (401). Check the key in .env: no quotes, no spaces.",
+        402: "Out of credit on this provider (402). Switch to Groq's free tier (GROQ_API_KEY in .env).",
+        413: "The request was too large for this model's free-tier limit (413).",
+        429: "The AI service is busy (429), even after waiting. Try again in a minute.",
+    }
+    return messages.get(status, f"LLM call failed: {str(error)[:300]}")
 
 
-def friendly_error(e: Exception) -> str:
-    """Turn provider errors into a sentence a person can act on."""
-    status = getattr(e, "status_code", None)
-    msg = str(e)
-    if status == 401:
-        return "The API key was rejected (401). Check the key in .env: no quotes, no spaces."
-    if status == 402:
-        return ("Out of credit on this provider (402). Switch to Groq's free tier (GROQ_API_KEY in .env), "
-                "or turn on offline demo mode in the sidebar.")
-    if status == 429:
-        return ("Free-tier rate limit reached (429), even after waiting. Try again in a minute; if it keeps "
-                "happening, the daily limit is used up, so turn on offline demo mode.")
-    if status == 413:
-        return "The request was too large for this model's free-tier limit (413)."
-    return f"LLM call failed: {msg[:300]}"
-
-
-def extract_json(text: str) -> dict:
-    """Pull the first JSON object out of a model reply (handles ```json fences and chatter)."""
-    t = text.strip()
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", t, re.S)
-    if fence:
-        t = fence.group(1)
-    else:
-        a, b = t.find("{"), t.rfind("}")
-        if a == -1 or b == -1:
-            raise ValueError("no JSON object in model output")
-        t = t[a:b + 1]
-    return json.loads(t)
+def extract_json(text):
+    text = text.strip()
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, re.S)
+    if fenced:
+        return json.loads(fenced.group(1))
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end == -1:
+        raise ValueError("no JSON object in model output")
+    return json.loads(text[start:end + 1])
 
 
 class Timer:
     def __enter__(self):
-        self.t = time.time()
+        self.start = time.time()
+        self.ms = 0
         return self
 
-    def __exit__(self, *a):
-        self.ms = int((time.time() - self.t) * 1000)
+    def __exit__(self, *args):
+        self.ms = int((time.time() - self.start) * 1000)
